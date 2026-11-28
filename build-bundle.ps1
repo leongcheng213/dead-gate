@@ -5,6 +5,8 @@ $html = [System.IO.File]::ReadAllText("$dir\index.html")
 $inline = @{
   './three.min.js'        = 'three.min.js'
   './models/ammo-icon.js' = 'models\ammo-icon.js'
+  './terrain.js'          = 'terrain.js'
+  './flashfloor.js'       = 'flashfloor.js'
   './main.js'             = 'main.js'
 }
 $kept = @()

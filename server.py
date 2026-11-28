@@ -330,6 +330,13 @@ def main():
                 conn, _ = srv.accept()
             except socket.timeout:
                 continue
+            # Send small messages at once. Without this, Nagle's algorithm holds
+            # each tiny input/snapshot until the previous one is acknowledged,
+            # adding tens to hundreds of ms of lag per hop in co-op.
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             th = threading.Thread(target=handle, args=(conn,))
             th.daemon = True
             th.start()

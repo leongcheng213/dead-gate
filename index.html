@@ -167,7 +167,7 @@
 
 <div id="menu" class="overlay">
   <h1>DEAD <span>GATE</span></h1>
-  <p class="sub">ZOMBIE HUNTING • 1 PLAYER • THEY COME FROM THE GATE</p>
+  <p class="sub">ZOMBIE HUNTING • THEY CLAW UP OUT OF THE GROUND</p>
   <div id="mode-tabs">
     <button id="tab-solo" class="active" onclick="window.setMode('solo')">1 PLAYER</button>
     <button id="tab-multi" onclick="window.setMode('multi')">👥 MULTIPLAYER</button>
@@ -180,27 +180,21 @@
   </div>
   <div id="load-status"></div>
   <div class="maps">
-    <div class="map-card" data-map="graveyard">
-      <div class="preview" style="background:linear-gradient(#1a2b1a,#0d1a0d);border:1px solid #2d5a2d;color:#7f7;">🪦 🪦 🪦<br>GATE ⬆</div>
-      <h3>🪦 Graveyard</h3>
-      <p>Foggy cemetery. Tombstones block bullets. Slow zombies. Best for beginners.</p>
-      <button onclick="window.startGame('graveyard')">PLAY GRAVEYARD</button>
+    <div class="map-card" data-map="shift">
+      <div class="preview" style="background:linear-gradient(#24323e,#0c1218);border:1px solid #6aa09c;color:#9fe0d8;">▦ ▤ ▦<br>PROTOTYPE</div>
+      <h3>🧱 Shifting Grounds</h3>
+      <p>The land re-forms every wave into hills, canyons or a maze. No gates: they crawl out of cracks. Dodge crushing walls &amp; lava.</p>
+      <button onclick="window.startGame('shift')">PLAY SHIFTING</button>
     </div>
-    <div class="map-card" data-map="city">
-      <div class="preview" style="background:linear-gradient(#2b2b33,#111116);border:1px solid #555;color:#aaa;">🏢 🏚 🏢<br>GATE ⬆</div>
-      <h3>🏢 City Ruins</h3>
-      <p>Abandoned streets. Buildings = tight cover. Balanced speed & damage. Classic hunt.</p>
-      <button onclick="window.startGame('city')">PLAY CITY</button>
-    </div>
-    <div class="map-card" data-map="desert">
-      <div class="preview" style="background:linear-gradient(#5a4a2a,#2a2010);border:1px solid #aa8822;color:#ffdd66;">🌵 ☀️ 🌵<br>GATE ⬆</div>
-      <h3>🌵 Desert Outpost</h3>
-      <p>Open sand, few rocks. Nowhere to hide. Fast zombies, high score. Hard mode.</p>
-      <button onclick="window.startGame('desert')">PLAY DESERT</button>
+    <div class="map-card" data-map="flash">
+      <div class="preview" style="background:linear-gradient(#1a0c10,#05060a);border:1px solid #ff3a1a;color:#ff7a5a;">🟥 🟩 🟦<br>PROTOTYPE</div>
+      <h3>🟥 Flash Floor</h3>
+      <p>Each wave runs one light pattern. RED burns — <b>SPACE</b> to jump it — GREEN is safe. Some waves you win by grabbing every BLUE tile instead. Zombies can't jump.</p>
+      <button onclick="window.startGame('flash')">PLAY FLASH</button>
     </div>
   </div>
   <div id="controls-help">
-    <b>W</b><b>A</b><b>S</b><b>D</b> move &nbsp; • &nbsp; <b>MOUSE</b> aim &nbsp; • &nbsp; <b>SPACE</b> / click shoot &nbsp; • &nbsp; <b>1</b>-<b>=</b> / wheel / click boxes change weapon &nbsp; • &nbsp; <b>R</b> buy ammo &nbsp; • &nbsp; <b>Q</b> upgrade weapon &nbsp; • &nbsp; <b>E</b> buy First Aid &nbsp; • &nbsp; <b>T</b> revive teammate (co-op) &nbsp; • &nbsp; <b>`</b> shop &nbsp; • &nbsp; <b>ESC</b> pause / menu
+    <b>W</b><b>A</b><b>S</b><b>D</b> move &nbsp; • &nbsp; <b>MOUSE</b> aim &nbsp; • &nbsp; <b>CLICK</b> shoot &nbsp; • &nbsp; <b>SPACE</b> jump &nbsp; • &nbsp; <b>1</b>-<b>=</b> / wheel / click boxes change weapon &nbsp; • &nbsp; <b>R</b> buy ammo &nbsp; • &nbsp; <b>Q</b> upgrade weapon &nbsp; • &nbsp; <b>E</b> buy First Aid &nbsp; • &nbsp; <b>T</b> revive teammate (co-op) &nbsp; • &nbsp; <b>`</b> shop &nbsp; • &nbsp; <b>ESC</b> pause / menu
     <br>Press <b>`</b> any time during the hunt to open the shop window — weapons, ammo, upgrades, stats, aid and extra life are all in there.
     <br><b>12 weapons</b>: Pistol, Rifle, Shotgun, SMG, Sniper, Minigun, 💣 Grenade (hold CLICK to charge, release to lob), 🚀 Rocket, ⚫ Mine, 🔮 Plasma, ☠️ Bane, 🔱 Railgun (bolts pierce walls) — kills reveal them in the shop, cash buys your own copy (+ammo, single combined upgrade to Lv15, ✚ aid)
     <br>Zombies drop <b style="color:#ffdd66">$ coins</b> • buy stats (❤ max HP, 🛡 defense, 👟 speed), aid, 💖 life • upgrade each weapon with ONE button to Lv15 (damage + rate + mag every level, pierce/blast every 3) • ⚠️ explosives hurt YOU too • <b>👹 Boss every 10 rounds</b> — Brute, Spitter, Blink, Wraith, Summoner, then combos! • new breeds join as rounds climb: spitters, dashers, bombers, leapers, speeders, splitters, menders, shades…
@@ -221,9 +215,8 @@
       <div>ROOM <span id="net-roomcode">----</span> <span id="net-hostbadge"></span></div>
       <ol id="net-roster"></ol>
       <div id="net-maprow">MAP:
-        <button data-map="graveyard" class="sel" onclick="window.netMap('graveyard')">🪦</button>
-        <button data-map="city" onclick="window.netMap('city')">🏢</button>
-        <button data-map="desert" onclick="window.netMap('desert')">🌵</button>
+        <button data-map="shift" class="sel" onclick="window.netMap('shift')">🧱</button>
+        <button data-map="flash" onclick="window.netMap('flash')">🟥</button>
       </div>
       <div id="net-diffrow">DIFFICULTY:
         <button data-diff="0" class="sel" onclick="window.netDiff(0)">🟢 EASY</button>
@@ -281,6 +274,8 @@
 </div>
 
 <script src="./models/ammo-icon.js"></script>
+<script src="./terrain.js"></script>
+<script src="./flashfloor.js"></script>
 <script src="./main.js"></script>
 <script>
 // Menu wiring that works even if main.js fails to load: clicking anywhere on a

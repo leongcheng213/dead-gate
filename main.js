@@ -25,7 +25,7 @@ const PCOLORS = [0x2266cc, 0xcc7722, 0x8833cc, 0x22cccc];
 const BUILD = 'pred-2';
 const NET = {
   ws: null, id: -1, slot: 0, host: false, room: null, name: 'Hunter',
-  peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'graveyard', diffPick: 0,
+  peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'shift', diffPick: 0,
   pendingWsel: -1, buyAs: null,
 };
 let players = [];
@@ -99,7 +99,7 @@ function makePlayer(slot, name) {
   g.add(gunMesh, flash, ring, cloak, st1, st2, tag);
   g.position.set((slot - 1.5) * 3, 0, 10);
   scene.add(g);
-  return { slot, name, color, group: g, gunMesh, flash, tag,
+  return { slot, name, color, group: g, gunMesh, flash, tag, ring,
     hp: 100, maxHp: 100, speed: 9, radius: 0.7,
     aim: new THREE.Vector3(0, 0, -1), weaponIndex: 0,
     alive: true, ghost: false, kit: 0, money: 0,
@@ -288,7 +288,7 @@ function netConnect(create, code) {
   ws.onerror = () => { netSay('Cannot reach server — check HOST:PORT and server.py'); };
   updateLobbyUI();
 }
-window.netCreate = function () { NET.mapPick = NET.mapPick || 'graveyard'; netConnect(true); };
+window.netCreate = function () { NET.mapPick = NET.mapPick || 'shift'; netConnect(true); };
 window.netJoin = function () { netConnect(false); };
 window.netLeave = function () {
   try { if (NET.ws) { try { NET.ws.close(); } catch (e) {} } } catch (e) {}
@@ -304,7 +304,7 @@ window.netLeave = function () {
 window.netStart = function () {
   if (!isNet()) { netSay('Create or join a room first'); return; }
   if (!isHost()) { netSay('Only the host can start'); return; }
-  const map = NET.mapPick || 'graveyard';
+  const map = NET.mapPick || 'shift';
   netSend({ t: 'diff', diff: NET.diffPick || 0 }); // order-preserved: guests set it before start
   netSend({ t: 'start', map });
   // Host starts immediately; the echoed broadcast is ignored via debounce.
@@ -312,7 +312,7 @@ window.netStart = function () {
   try { window.startGame(map, true); } catch (e) {}
 };
 window.netMap = function (map) {
-  NET.mapPick = map || 'graveyard';
+  NET.mapPick = map || 'shift';
   updateLobbyUI();
   if (isNet() && isHost()) netSend({ t: 'map', map: NET.mapPick });
   else if (isNet() && !isHost()) netSay('Only the host picks the map');
@@ -343,7 +343,7 @@ function handleNetMsg(msg) {
     return;
   }
   if (t === 'start') {
-    const map = msg.map || NET.mapPick || 'graveyard';
+    const map = msg.map || NET.mapPick || 'shift';
     NET.mapPick = map;
     updateLobbyUI();
     // Ignore the host's own echo (host already started synchronously).
@@ -385,6 +385,7 @@ function handleNetMsg(msg) {
     p.net.fire = !!msg.fire;
     if (msg.wsel !== undefined) p.net.wsel = msg.wsel;
     p.net._t = performance.now();
+    if (msg.sq !== undefined) p.net.sq = msg.sq | 0;   // last input the host has (guest replays the rest)
     return;
   }
   if (t === 'buy') {
@@ -438,11 +439,13 @@ function buildSnapshot() {
     defense: G.defense, spawnLeft: (G.spawnQueue || 0) + zombies.length + ((G.bossQueue || []).length),
     diff: G.diff || 0,
   };
+  if (fOn()) { g.ft = +FLASH.t.toFixed(2); g.bl = FLASH.blueList(); g.cm = G.collectMode ? 1 : 0; }
   const ps = [];
   for (const p of players) {
     if (!p || !p.group) continue;
     ps.push({
-      slot: p.slot, x: +p.group.position.x.toFixed(2), z: +p.group.position.z.toFixed(2),
+      slot: p.slot, x: +p.group.position.x.toFixed(3), z: +p.group.position.z.toFixed(3), y: +p.group.position.y.toFixed(2),
+      sq: (p.net && p.net.sq) || 0,
       ax: +(p.aim ? p.aim.x : 0).toFixed(3), az: +(p.aim ? p.aim.z : -1).toFixed(3),
       hp: Math.ceil(p.hp), maxHp: p.maxHp, alive: !!p.alive, wi: p.weaponIndex,
       mny: Math.round(p.money || 0), spd: +(+p.speed || 9).toFixed(2),
@@ -458,7 +461,7 @@ function buildSnapshot() {
     if (!z || !z.group) continue;
     zs.push({
       id: z.id, boss: z.isBoss ? (z.bossKind || 0) : -1, type: z.type || 'normal',
-      x: +z.group.position.x.toFixed(2), z: +z.group.position.z.toFixed(2),
+      x: +z.group.position.x.toFixed(2), z: +z.group.position.z.toFixed(2), y: +z.group.position.y.toFixed(2),
       hp: Math.ceil(z.hp), maxHp: z.maxHp, inv: !!z.invisible,
     });
   }
@@ -492,7 +495,7 @@ function buildSnapshot() {
       };
     }
   }
-  return { t: 'snap', seq: ++NET.seq, g, ps, zs, ds, ms, w, pa };
+  return { t: 'snap', seq: ++NET.seq, ht: Math.round(performance.now()), g, ps, zs, ds, ms, w, pa };
 }
 function guestCoinMesh(x, z) {
   const m = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.07, 12),
@@ -518,6 +521,11 @@ function applySnapshot(s) {
     if (!s || !s.g) return;
     if (typeof G === 'undefined' || !scene) return;
     const wasShopOpen = !!G.shopOpen;
+    // estimate host clock -> local clock (smallest delay seen, slowly re-checked)
+    if (s.ht) {
+      const off = performance.now() / 1000 - s.ht / 1000;
+      NET.clockOff = (NET.clockOff === undefined) ? off : Math.min(off, NET.clockOff + 0.003);
+    }
     G.round = s.g.round; G.score = s.g.score; G.kills = s.g.kills;
     if (s.g.diff !== undefined) G.diff = Math.max(0, Math.min(2, s.g.diff | 0));
     G.lives = s.g.lives; G.state = s.g.state; G.isBossRound = !!s.g.boss;
@@ -577,27 +585,28 @@ function applySnapshot(s) {
           players[d.slot] = p;
           if (d.slot === NET.slot) player = p;
         }
-        p._tx = d.x; p._tz = d.z;
+        p._tx = d.x; p._tz = d.z; p._ty = d.y;
+        if (d.spd) p.speed = d.spd;
+        if (p !== player) bufPush(p, s.ht, d.x, d.z, d.y);
         // Own hunter is predicted locally (see updateGuestVisuals): keep a
         // short snapshot history so we can extrapolate to the host's NOW.
         // Teleport-scale jumps (revive/rebirth/round-start) snap immediately.
         // Aim/rotation stay local too — the snapshot only echoes our own input.
         if (p === player && p.group) {
-          const now = performance.now() / 1000;
-          p._hist = p._hist || [];
-          const last = p._hist[p._hist.length - 1];
-          if (!last) {
-            p.group.position.x = d.x; p.group.position.z = d.z;
-            p._hist = [{ x: d.x, z: d.z, t: now }];
-          } else {
-            const jx = d.x - last.x, jz = d.z - last.z;
-            if (jx * jx + jz * jz > 12.25) { // >3.5u between snaps: teleport
-              p.group.position.x = d.x; p.group.position.z = d.z;
-              p._hist = [{ x: d.x, z: d.z, t: now }];
-            } else {
-              p._hist.push({ x: d.x, z: d.z, t: now });
-              if (p._hist.length > 3) p._hist.shift();
-            }
+          // Reconcile: the host has applied our inputs up to d.sq. Start from
+          // its position, replay what we've done since, and ease toward that
+          // -- so you only get corrected when you truly disagree with the host.
+          NET.pred = (NET.pred || []).filter((e) => e.sq > (d.sq || 0));
+          let tx = d.x, tz = d.z;
+          for (const e of NET.pred) { tx += e.dx; tz += e.dz; }
+          const pos = p.group.position;
+          const ex = tx - pos.x - (p._cx || 0), ez = tz - pos.z - (p._cz || 0);
+          const e2 = ex * ex + ez * ez;
+          if (!p._synced || e2 > 9 || !(p.alive || p.ghost)) {   // first contact, teleport, or dead: snap
+            pos.x = tx; pos.z = tz; p._cx = 0; p._cz = 0; p._synced = true;
+            p._baseY = groundY(tx, tz);
+          } else if (e2 > 0.0025) {
+            p._cx = (p._cx || 0) + ex; p._cz = (p._cz || 0) + ez;
           }
         } else {
           p.aim.set(d.ax || 0, 0, (d.az === undefined ? -1 : d.az));
@@ -653,7 +662,8 @@ function applySnapshot(s) {
         want[d.id] = true;
         const cur = byId[d.id];
         if (cur && cur.group) {
-          cur._tx = d.x; cur._tz = d.z;
+          cur._tx = d.x; cur._tz = d.z; cur._ty = d.y;
+          bufPush(cur, s.ht, d.x, d.z, d.y);
           cur.hp = d.hp; cur.maxHp = d.maxHp || cur.maxHp;
           if (!!d.inv !== !!cur.invisible) {
             cur.invisible = !!d.inv;
@@ -670,7 +680,9 @@ function applySnapshot(s) {
           if (!nz) continue;
           nz.id = d.id;
           nz.hp = d.hp; nz.maxHp = d.maxHp || nz.hp;
-          nz._tx = px; nz._tz = pz;
+          nz._tx = px; nz._tz = pz; nz._ty = d.y;
+          bufPush(nz, s.ht, px, pz, d.y);
+          if (fOn()) addCrack(px, pz, d.boss >= 0);   // it tore its way up out of the floor
           nz.group.position.x = px; nz.group.position.z = pz;
           if (d.inv) { nz.invisible = true; try { if (nz.bodyMesh) nz.bodyMesh.visible = false; } catch (e) {} }
         }
@@ -702,6 +714,14 @@ function applySnapshot(s) {
         } else { mines[i].mesh.position.x = mm[i].x; mines[i].mesh.position.z = mm[i].z; }
       }
     } catch (e) {}
+    // Flash Floor: keep the floor clock and the blue tiles in step with the host
+    try {
+      if (fOn() && s.g.ft !== undefined) {
+        if (FLASH.pattern && Math.abs(FLASH.t - s.g.ft) > 0.2) FLASH.t = s.g.ft;
+        FLASH.setBlues(s.g.bl);
+        G.collectMode = !!s.g.cm;
+      }
+    } catch (e) {}
     try { updateHUD(); } catch (e) {}
     try {
       if (wasShopOpen || G.shopOpen) {
@@ -721,10 +741,31 @@ function handleNetEv(e) {
     } else if (kind === 'round') {
       try {
         G.round = e.n || G.round; G.isBossRound = !!e.boss;
-      if (e.boss) { showBanner(`⚠ BOSS — ROUND ${e.n} ⚠`, 2600); showMessage(`☠ ${e.names || 'boss'} from the GATES…`, 3000); }
-      else { showBanner(`ROUND ${e.n}`, 2200); showMessage(`☠ zombies incoming from the GATES!`, 2600); }
+      if (e.boss) { showBanner(`⚠ BOSS — ROUND ${e.n} ⚠`, 2600); showMessage(`☠ ${e.names || 'boss'} from the ${tOn() ? "CLEFTS" : "CRACKS"}…`, 3000); }
+      else { showBanner(`ROUND ${e.n}`, 2200); showMessage(`☠ zombies incoming from the ${tOn() ? "CLEFTS" : "CRACKS"}!`, 2600); }
         sfx.round(); updateHUD();
       } catch (err) {}
+    } else if (kind === 'terrain') {
+      // the host re-formed the ground: play the same shift here
+      try {
+        if (tOn()) {
+          TERRAIN.importShift(e.d, e.k, !!e.now);
+          if (!e.now && e.k === 'full') { showBanner(`⚠ THE GROUND SHIFTS — ${e.d.name || ''}`, 2400); showMessage('RED = wall rising (crush) • ORANGE = lava • move!', 2600); }
+          if (!e.now && e.k === 'local') { showBanner('⚠ AFTERSHOCK', 1400); showMessage('Get off the RED tiles!', 1800); }
+        }
+      } catch (err) {}
+    } else if (kind === 'flash') {
+      // same seed + pattern as the host: the identical floor, tile for tile
+      try {
+        if (fOn()) {
+          const plan = FLASH.startWave(e.r, e.hunters || [], e.seed, e.name);
+          G.collectMode = plan.collect;
+          announceFlash(plan, e.r, e.count || 0);
+          updateHUD();
+        }
+      } catch (err) {}
+    } else if (kind === 'hostbg') {
+      try { showMessage(e.hidden ? "⏸ The host's game is in the background — it runs slowly until they come back" : '▶ Host is back', e.hidden ? 6000 : 1500); } catch (err) {}
     } else if (kind === 'shopveil') {
       try {
         const veil = document.getElementById('host-shop-veil');
@@ -733,6 +774,7 @@ function handleNetEv(e) {
     } else if (kind === 'msg') {
       try { showMessage(e.text || '', 2500); } catch (err) {}
     } else if (kind === 'clear') {
+      G.collectMode = false;
       try { showBanner(`ROUND ${e.n} CLEAR!`, 2000); showMessage(`+${e.bonus || 0} bonus • +$${e.cash || 0} cash • heal with E / shop (\`)!`, 4000); sfx.pickup(); updateHUD(); } catch (err) {}
     } else if (kind === 'over') {
       try { teamGameOver(); } catch (err) {}
@@ -740,6 +782,34 @@ function handleNetEv(e) {
   } catch (e) {}
 }
 let NET_GUEST_SHOT = 0;
+// ---- guest interpolation: draw other hunters + zombies ~100 ms in the past,
+// smoothly between two real snapshots (steady even when packets arrive unevenly)
+const INTERP_DELAY = 0.1;
+function bufPush(o, ht, x, z, y) {
+  if (!ht) return;
+  const t = ht / 1000;
+  o._buf = o._buf || [];
+  const last = o._buf[o._buf.length - 1];
+  if (last && t <= last.t) return;
+  o._buf.push({ t, x, z, y: y || 0 });
+  if (o._buf.length > 30) o._buf.shift();
+}
+function bufSample(o, rt) {
+  const b = o._buf;
+  if (!b || !b.length) return null;
+  if (rt <= b[0].t) return b[0];
+  for (let i = b.length - 1; i >= 1; i--) {
+    if (b[i - 1].t <= rt && rt <= b[i].t) {
+      const a = b[i - 1], c = b[i], f = (rt - a.t) / Math.max(1e-4, c.t - a.t);
+      return { x: a.x + (c.x - a.x) * f, z: a.z + (c.z - a.z) * f, y: a.y + (c.y - a.y) * f };
+    }
+  }
+  // past the newest snapshot (a late packet): extrapolate a little, then hold
+  const c = b[b.length - 1];
+  if (b.length < 2) return c;
+  const a = b[b.length - 2], over = Math.min(0.15, rt - c.t), dtb = Math.max(1e-3, c.t - a.t);
+  return { x: c.x + (c.x - a.x) / dtb * over, z: c.z + (c.z - a.z) / dtb * over, y: c.y };
+}
 function netTick(dt) {
   if (!isNet()) return;
   try {
@@ -753,7 +823,7 @@ function netTick(dt) {
         }
       } catch (e) {}
       NET.snapTimer += dt;
-      if (NET.snapTimer >= 0.10) { // ~10Hz: fresher truth, still tiny packets
+      if (NET.snapTimer >= 0.05) { // ~20Hz: guests interpolate between these
         NET.snapTimer = 0;
         if (typeof G !== 'undefined' && (G.state === 'playing' || G.state === 'intermission')) {
           try { netSend(buildSnapshot()); } catch (e) {}
@@ -761,17 +831,21 @@ function netTick(dt) {
       }
     } else {
       NET.inTimer += dt;
-      if (NET.inTimer >= 0.06) {
-        NET.inTimer = 0;
-        if (!player || typeof G === 'undefined' || (G.state !== 'playing' && G.state !== 'intermission')) return;
-        const k = {};
-        if (keys.KeyW || keys.ArrowUp) k.KeyW = true;
-        if (keys.KeyS || keys.ArrowDown) k.KeyS = true;
-        if (keys.KeyA || keys.ArrowLeft) k.KeyA = true;
-        if (keys.KeyD || keys.ArrowRight) k.KeyD = true;
-        const wsel = (NET.pendingWsel !== undefined && NET.pendingWsel >= 0) ? NET.pendingWsel : -1;
+      if (!player || typeof G === 'undefined' || (G.state !== 'playing' && G.state !== 'intermission')) return;
+      const k = {};
+      if (keys.KeyW || keys.ArrowUp) k.KeyW = true;
+      if (keys.KeyS || keys.ArrowDown) k.KeyS = true;
+      if (keys.KeyA || keys.ArrowLeft) k.KeyA = true;
+      if (keys.KeyD || keys.ArrowRight) k.KeyD = true;
+      if (keys.Space) k.Space = true;   // jump (the host simulates it too)
+      const wsel = (NET.pendingWsel !== undefined && NET.pendingWsel >= 0) ? NET.pendingWsel : -1;
+      const sig = Object.keys(k).join() + (G.mouseFireHeld ? 'F' : '') + wsel;
+      // every input is numbered; movement/fire changes go out immediately
+      if (NET.inTimer >= 0.033 || sig !== NET.lastSig) {
+        NET.inTimer = 0; NET.lastSig = sig;
+        NET.inSq = (NET.inSq || 0) + 1;
         try {
-          netSend({ t: 'in', keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!(keys.Space || G.mouseFireHeld), wsel });
+          netSend({ t: 'in', sq: NET.inSq, keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!G.mouseFireHeld, wsel });
         } catch (e) {}
         if (wsel >= 0) NET.pendingWsel = -1;
       }
@@ -786,48 +860,60 @@ function updateGuestVisuals(dt) {
     for (const p of players) {
       if (!p || !p.group) continue;
       if (p === player) {
-        // Client-side prediction: walk yourself instantly with local keys,
-        // then converge toward the host's truth (snapshots correct drift,
-        // knockbacks and teleports). No firing/pickups/damage here — the
-        // host stays authoritative for all of that.
+        // Client-side prediction: walk, climb and jump instantly with local
+        // keys -- the same rules the host runs. Each frame's move is logged
+        // under the current input number so snapshots can be replayed onto.
+        const pos = p.group.position;
         if (p.alive || p.ghost) {
+          let base = p._baseY !== undefined ? p._baseY : pos.y - (p.jumpH || 0);
           let mx = 0, mz = 0;
           if (keys.KeyW || keys.ArrowUp) mz -= 1;
           if (keys.KeyS || keys.ArrowDown) mz += 1;
           if (keys.KeyA || keys.ArrowLeft) mx -= 1;
           if (keys.KeyD || keys.ArrowRight) mx += 1;
           const len = Math.hypot(mx, mz);
+          const climbing = tOn() && base < groundY(pos.x, pos.z) - 0.15;
+          const bx = pos.x, bz = pos.z;
           if (len > 0) {
-            mx /= len; mz /= len;
-            p.group.position.x += mx * p.speed * dt;
-            p.group.position.z += mz * p.speed * dt;
+            const sp = p.speed * (climbing ? 0.55 : 1) * dt;
+            pos.x += mx / len * sp; pos.z += mz / len * sp;
           }
-        }
-        // Reconcile toward where the host is NOW: extrapolate the snapshot
-        // history forward by its own velocity (+ a tick of batching lag).
-        // This removes the systematic drag of chasing stale positions —
-        // prediction and target agree, so only true drift gets corrected.
-        const hh = p._hist || [];
-        if (hh.length) {
-          const last = hh[hh.length - 1];
-          let hvx = 0, hvz = 0;
-          if (hh.length >= 2) {
-            const a = hh[hh.length - 2];
-            const hdt = Math.max(0.05, last.t - a.t);
-            hvx = (last.x - a.x) / hdt; hvz = (last.z - a.z) / hdt;
-            const hsp = Math.hypot(hvx, hvz), msp = p.speed * 1.15 + 0.3;
-            if (hsp > msp) { hvx *= msp / hsp; hvz *= msp / hsp; }
+          clampToArena(pos, p.radius);
+          if (tOn()) {
+            pos.y = base; TERRAIN.resolve(pos, p.radius);
+            base = settleY(base, pos.x, pos.z, dt);
+          } else base = 0;
+          NET.pred = NET.pred || [];
+          NET.pred.push({ sq: NET.inSq || 0, dx: pos.x - bx, dz: pos.z - bz });
+          if (NET.pred.length > 240) NET.pred.shift();
+          // jump, predicted (the host runs the same arc for damage)
+          const jk = !!keys.Space;
+          if (jk && !p.jumpHeld && !p.ghost && !(p.jumpH > 0) && !climbing) { p.jumpV = JUMP_V; p.jumpH = 0.001; beep(420, 0.07, 'square', 0.035, 620); }
+          p.jumpHeld = jk;
+          if (p.jumpH > 0) {
+            p.jumpV -= JUMP_G * dt; p.jumpH += p.jumpV * dt;
+            if (p.jumpH <= 0) { p.jumpH = 0; p.jumpV = 0; burst(pos.clone(), 0x8899aa, 0.25); }
           }
-          const now2 = performance.now() / 1000;
-          const look = Math.min(0.5, Math.max(0, now2 - last.t) + 0.06);
-          const tx = last.x + hvx * look, tz = last.z + hvz * look;
-          const ck = 1 - Math.pow(0.001, dt); // firm: residual error is real drift
-          p.group.position.x += (tx - p.group.position.x) * ck;
-          p.group.position.z += (tz - p.group.position.z) * ck;
+          // ease out any disagreement the last snapshot found
+          if (p._cx || p._cz) {
+            const c = 1 - Math.pow(0.02, dt);
+            const ax = (p._cx || 0) * c, az = (p._cz || 0) * c;
+            pos.x += ax; pos.z += az; p._cx -= ax; p._cz -= az;
+            if (tOn()) { pos.y = base; TERRAIN.resolve(pos, p.radius); }
+          }
+          p._baseY = base;
+          pos.y = base + (p.jumpH || 0);
+        } else if (p._tx !== undefined) {
+          pos.x = p._tx; pos.z = p._tz; pos.y = p._ty || 0;
         }
-      } else if (p._tx !== undefined) {
-        p.group.position.x += (p._tx - p.group.position.x) * k;
-        p.group.position.z += (p._tz - p.group.position.z) * k;
+      } else {
+        const rt = performance.now() / 1000 - (NET.clockOff || 0) - INTERP_DELAY;
+        const sm = NET.clockOff !== undefined ? bufSample(p, rt) : null;
+        if (sm) { p.group.position.set(sm.x, sm.y, sm.z); }
+        else if (p._tx !== undefined) {
+          p.group.position.x += (p._tx - p.group.position.x) * k;
+          p.group.position.z += (p._tz - p.group.position.z) * k;
+        }
       }
       clampToArena(p.group.position, p.radius);
       if (p.flashT > 0) { p.flashT -= dt; if (p.flashT <= 0) p.flash.visible = false; }
@@ -836,7 +922,7 @@ function updateGuestVisuals(dt) {
     }
     // Local shooting feedback (sound + flash only; the host spawns real shots).
     try {
-      if (player && player.alive && (keys.Space || G.mouseFireHeld)) {
+      if (player && player.alive && G.mouseFireHeld) {
         const now = performance.now() / 1000;
         const w = AW(player)[player.weaponIndex];
         if (w && w.unlocked && now - NET_GUEST_SHOT > Math.max(0.05, w.cooldown)) {
@@ -849,9 +935,17 @@ function updateGuestVisuals(dt) {
     for (const z of zombies) {
       if (!z || !z.group) continue;
       if (z._tx !== undefined) {
-        z.group.position.x += (z._tx - z.group.position.x) * k;
-        z.group.position.z += (z._tz - z.group.position.z) * k;
-        const dx = z._tx - z.group.position.x, dz = z._tz - z.group.position.z;
+        const ox = z.group.position.x, oz = z.group.position.z;
+        const zrt = performance.now() / 1000 - (NET.clockOff || 0) - INTERP_DELAY;
+        const zs = NET.clockOff !== undefined ? bufSample(z, zrt) : null;
+        if (zs) z.group.position.set(zs.x, zs.y, zs.z);
+        else {
+          z.group.position.x += (z._tx - z.group.position.x) * k;
+          z.group.position.z += (z._tz - z.group.position.z) * k;
+          if (z._ty !== undefined) z.group.position.y += (z._ty - z.group.position.y) * Math.min(1, dt * 14);
+        }
+        // facing + stride from how far it actually moved this frame
+        const dx = (z.group.position.x - ox) * 12, dz = (z.group.position.z - oz) * 12;
         if (dx * dx + dz * dz > 0.0004) z.group.rotation.y = Math.atan2(dx, dz);
         // guest-side shamble: march the limbs while closing distance
         const moving = (dx * dx + dz * dz) > 0.09;
@@ -918,32 +1012,29 @@ function updateGuestVisuals(dt) {
   } catch (e) {}
 }
 const MAPS = {
-  graveyard: {
-    label: '🪦 Graveyard',
+  // Prototype: the floor is a voxel grid that re-forms between waves (terrain.js).
+  shift: {
+    label: '🧱 Shifting Grounds',
     ground: 0x223322, floor: 0x385563, grout: 0x151f24,
-    fogColor: 0x070d0c, fogDensity: 0.022,
+    fogColor: 0x080b10, fogDensity: 0.014,
     wall: 0x2c3540, gateColor: 0x552222,
-    sky: 0x070d0c, light: 0x7a99aa, lightIntensity: 0.8,
-    speedMult: 0.9, hpMult: 0.9, scoreMult: 1.0,
-    desc: 'foggy'
+    sky: 0x080b10, light: 0x8aa6bb, lightIntensity: 0.95,
+    speedMult: 1.0, hpMult: 1.0, scoreMult: 1.3,
+    terrain: true,
+    palette: { l0: 0x2c4752, l1: 0x44727a, l2: 0x6aa09c, wall: 0x5a2c38 },
+    desc: 'shifting'
   },
-  city: {
-    label: '🏢 City Ruins',
-    ground: 0x3b3b42, floor: 0x39405a, grout: 0x181c28,
-    fogColor: 0x080810, fogDensity: 0.016,
-    wall: 0x484e5e, gateColor: 0x883300,
-    sky: 0x080810, light: 0x8899bb, lightIntensity: 0.85,
-    speedMult: 1.0, hpMult: 1.0, scoreMult: 1.2,
-    desc: 'urban'
-  },
-  desert: {
-    label: '🌵 Desert Outpost',
-    ground: 0x8a7344, floor: 0x5d4632, grout: 0x241812,
-    fogColor: 0x120c08, fogDensity: 0.013,
-    wall: 0x7a5f42, gateColor: 0x662200,
-    sky: 0x120c08, light: 0xddaa77, lightIntensity: 0.9,
-    speedMult: 1.22, hpMult: 1.05, scoreMult: 1.5,
-    desc: 'open'
+  // Prototype: a light-tile floor running fast, readable trap patterns (flashfloor.js).
+  flash: {
+    label: '🟥 Flash Floor',
+    ground: 0x101418, floor: 0x101418, grout: 0x050608,
+    fogColor: 0x040508, fogDensity: 0.01,
+    wall: 0x1c2230, gateColor: 0x552222,
+    sky: 0x040508, light: 0x8a9ab8, lightIntensity: 0.9,
+    speedMult: 0.9, hpMult: 0.9, scoreMult: 1.4,
+    countMult: 0.55, spawnMult: 1.6,   // a thinner horde: the floor is half the fight
+    flash: true,
+    desc: 'flashing'
   }
 };
 
@@ -1152,6 +1243,38 @@ let gateShimmer = null;
 // All four gates (north primary). Horde spawns split evenly across them;
 // counts and pacing are untouched.
 let gates = [];
+// Shifting Grounds terrain (terrain.js). Inactive on the classic maps.
+const TERRAIN = window.DGTerrain ? window.DGTerrain({ half: ARENA_HALF, palette: MAPS.shift.palette }) : null;
+function tOn() { return !!(TERRAIN && TERRAIN.active); }
+const LAVA_TINT = new THREE.Color(0xff5a14);
+// Flash Floor light tiles (flashfloor.js). Inactive on the other maps.
+const FLASH = window.DGFlash ? window.DGFlash({ half: ARENA_HALF }) : null;
+function fOn() { return !!(FLASH && FLASH.active); }
+// Flash Floor: announce a wave's goal and the one pattern it runs
+function announceFlash(plan, n, count) {
+  const tierName = ['', 'BEGINNER', 'CHALLENGE', 'HELL'][plan.tier];
+  const how = {
+    SWEEP: 'lines glide across — SPACE to jump them',
+    ZIGZAG: 'stripes march across — slip through the gaps',
+    FLOOD: 'the floor floods red — ride the GREEN islands',
+    SHUFFLE: `red & green re-roll every ${Math.round(plan.period)}s — reach the new GREEN while it flickers`,
+  }[plan.name];
+  showBanner(plan.collect ? `ROUND ${n} — COLLECT ALL ${plan.total} 🟦` : `ROUND ${n} — KILL ALL ${count} 🧟`, 3200);
+  showMessage(`${plan.name} · ${tierName} — ${how}` + (plan.collect ? ' • the horde never stops: grab the blue tiles!' : ''), 4200);
+  beep(plan.collect ? 660 : 440, 0.15, 'square', 0.06);
+}
+// Jump (Space, every map): a hop of ~1.2 units. It clears a red tile or a
+// zombie's swipe, but never lets you up a cliff you couldn't step up.
+const JUMP_V = 7.6, JUMP_G = 24;
+function groundY(x, z) { return tOn() ? TERRAIN.heightAt(x, z) : 0; }
+// Feet follow the terrain: climb a step over a beat, drop fast, ride rising columns.
+function settleY(gy, x, z, dt) {
+  const target = groundY(x, z);
+  if (TERRAIN.state === 'rise' || target - gy > 1.6) return target;
+  if (target > gy) return Math.min(target, gy + 7 * dt);
+  // off a ledge: a quick fall (no snapping), so a cliff drop reads as a drop
+  return Math.max(target, gy - (gy - target > 1.2 ? 11 : 14) * dt);
+}
 function buildGate(gd, signGeo, signMat) {
   const grp = new THREE.Group();
   grp.position.set(gd.x, 0, gd.z);
@@ -1188,12 +1311,77 @@ function buildGate(gd, signGeo, signMat) {
     mesh: portal, glow, shimmer, group: grp };
   return rec;
 }
+// Flash Floor has no clefts in the ground: each zombie tears its own crack
+// somewhere well away from the hunters, glows, and claws up out of it.
+let cracks = [];
+const crackGlowTex = (() => {
+  const S = 64, cv = document.createElement('canvas'); cv.width = cv.height = S;
+  const cx = cv.getContext('2d'), gr = cx.createRadialGradient(S / 2, S / 2, 2, S / 2, S / 2, S / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,0.9)'); gr.addColorStop(0.45, 'rgba(255,255,255,0.3)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  cx.fillStyle = gr; cx.fillRect(0, 0, S, S);
+  return new THREE.CanvasTexture(cv);
+})();
+function addCrack(x, z, big) {
+  const g = new THREE.Group();
+  const mats = [];
+  const s = big ? 1.6 : 1;
+  const pitMat = new THREE.MeshBasicMaterial({ color: 0x120202, transparent: true, opacity: 1 });
+  const pit = new THREE.Mesh(new THREE.BoxGeometry(1.3 * s, 0.03, 1.3 * s), pitMat); g.add(pit); mats.push([pitMat, 1]);
+  const crackMat = new THREE.MeshBasicMaterial({ color: 0xff4a22, transparent: true, opacity: 1 });
+  mats.push([crackMat, 1]);
+  const a0 = Math.random() * Math.PI;
+  for (let k = 0; k < 4; k++) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry((1.6 - k * 0.25) * s, 0.05, 0.12 * s), crackMat);
+    m.rotation.y = a0 + (k - 1.5) * 0.55 + (Math.random() - 0.5) * 0.3;
+    m.position.set((Math.random() - 0.5) * 0.4, 0.03, (Math.random() - 0.5) * 0.4);
+    g.add(m);
+  }
+  const glowMat = new THREE.MeshBasicMaterial({ map: crackGlowTex, color: 0xff3a1a, transparent: true, opacity: 0.6,
+    blending: THREE.AdditiveBlending, depthWrite: false });
+  const glow = new THREE.Mesh(new THREE.PlaneGeometry(4 * s, 4 * s), glowMat);
+  glow.rotation.x = -Math.PI / 2; glow.position.y = 0.05; g.add(glow); mats.push([glowMat, 0.6]);
+  g.position.set(x, groundY(x, z) + 0.02, z);
+  g.scale.set(0.05, 1, 0.05);
+  worldGroup.add(g);
+  cracks.push({ g, mats, t: 0, life: big ? 4.5 : 3.2 });
+}
+function updateCracks(dt) {
+  for (let i = cracks.length - 1; i >= 0; i--) {
+    const c = cracks[i];
+    c.t += dt;
+    if (!c.g.parent || c.t >= c.life) { if (c.g.parent) c.g.parent.remove(c.g); cracks.splice(i, 1); continue; }
+    const open = Math.min(1, c.t * 4);
+    c.g.scale.set(open, 1, open);
+    const fade = Math.min(1, (c.life - c.t) / 1.0);
+    for (const [m, base] of c.mats) m.opacity = base * fade;
+  }
+}
+// a spot for a new crack: inside the arena, well away from every hunter
+function crackSpot() {
+  const hs = alivePlayers().map((q) => q.group.position);
+  let best = null, bd = -1;
+  for (let t = 0; t < 30; t++) {
+    const x = (Math.random() - 0.5) * (ARENA_HALF * 2 - 6), z = (Math.random() - 0.5) * (ARENA_HALF * 2 - 6);
+    const d = hs.length ? Math.min(...hs.map((h) => Math.hypot(h.x - x, h.z - z))) : 99;
+    if (d >= 14) return { x, z };
+    if (d > bd) { bd = d; best = { x, z }; }
+  }
+  return best;
+}
 function pickGate() {
+  // Shifting Grounds: a random open cleft stands in for a gate
+  if (tOn() && TERRAIN.clefts.length) {
+    const c = TERRAIN.clefts[(Math.random() * TERRAIN.clefts.length) | 0];
+    return { pos: c.pos, face: { x: 0, z: 0 }, glow: c.light, cleft: true };
+  }
+  // Flash Floor: a fresh crack each time (opened by the spawner, not here)
+  if (fOn()) return { pos: crackSpot(), face: { x: 0, z: 0 }, glow: null, cleft: true, crack: true };
   if (!gates.length) return { pos: gatePos, face: { x: 0, z: 1 }, glow: gateGlow };
   return gates[(Math.random() * gates.length) | 0];
 }
 // Mouth of a gate: a step inside the arena plus sideways jitter.
 function gateSpawn(g) {
+  if (g.cleft) return { x: g.pos.x + (Math.random() - 0.5) * 1.0, z: g.pos.z + (Math.random() - 0.5) * 1.0 };
   const l = (Math.random() - 0.5) * 4;
   return {
     x: g.pos.x + g.face.x * 1 + (g.face.x === 0 ? l : 0),
@@ -1262,7 +1450,7 @@ function addTorch(x, z) {
   torches.push({ light, flame, outer, seed: Math.random() * 10, x, z });
 }
 function spawnEmber() {
-  if (embers.length > 46) return;
+  if (embers.length > 46 || fOn()) return;   // the light floor stays clean
   const gt = pickGate();
   let sx = gt.pos.x + gt.face.x, sz = gt.pos.z + gt.face.z;
   if (torches.length && Math.random() < 0.5) {
@@ -1379,7 +1567,7 @@ function scatterRubble() {
 // ============ GAME STATE ============
 const G = {
   state: 'menu', // menu | playing | intermission | gameover
-  mapKey: 'graveyard',
+  mapKey: 'shift',
   round: 1, score: 0, kills: 0,
   spawnQueue: 0, spawnTimer: 0, spawnInterval: 1.2,
   isBossRound: false, bossesToSpawn: 0, bossSpawnTimer: 0,
@@ -1484,6 +1672,7 @@ function clearWorld() {
   for (const e of embers) scene.remove(e.mesh);
   embers = [];
   gates = [];
+  cracks = [];
   gateMesh = null; gateGlow = null; gateShimmer = null;
   for (const p of players) {
     if (!p) continue;
@@ -1562,14 +1751,43 @@ function buildMap(mapKey) {
   scene.fog.color.setHex(cfg.fogColor);
   scene.fog.density = cfg.fogDensity;
   hemi.color.setHex(cfg.light); hemi.intensity = cfg.lightIntensity;
+  if (TERRAIN) TERRAIN.active = false;
+  if (FLASH) FLASH.active = false;
+  G.shiftDelay = 0;
 
-  // ground: procedural flagstones baked per map (dark grout, teal slabs)
-  const gGeo = new THREE.PlaneGeometry(ARENA_HALF * 2 + 8, ARENA_HALF * 2 + 8);
-  const gMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: flagstoneTexture(cfg.floor, cfg.grout), roughness: 1 });
-  const ground = new THREE.Mesh(gGeo, gMat);
-  ground.rotation.x = -Math.PI / 2;
-  ground.receiveShadow = true;
-  worldGroup.add(ground);
+  if (cfg.flash && FLASH) {
+    FLASH.build(worldGroup);
+  } else if (cfg.terrain && TERRAIN) {
+    // voxel columns replace the flat floor. No gates: the horde climbs out of
+    // clefts that the terrain tears open each time it re-forms.
+    TERRAIN.build(worldGroup);
+    TERRAIN.lastLayout = '';
+    TERRAIN.generate(1, [{ x: -4.5, z: 10 }], 'LANDSCAPE');
+    TERRAIN.applyNow();
+    netEv({ kind: 'terrain', d: TERRAIN.exportShift(), k: 'full', now: true }); // co-op: guests take the host's ground
+    TERRAIN.onRise = (kind) => {
+      beep(55, kind === 'local' ? 0.8 : 1.3, 'sawtooth', 0.14, 35);
+      beep(82, 0.9, 'square', 0.05, 50);
+    };
+    TERRAIN.onDone = (kind) => {
+      G.shake = Math.min(0.9, G.shake + (kind === 'local' ? 0.3 : 0.4));
+      sfx.boom();
+      if (G.trapKills > 0) {
+        showMessage(`🪨 The ground took ${G.trapKills} zombie${G.trapKills > 1 ? 's' : ''} with it!`, 2200);
+        G.trapKills = 0;
+        return;
+      }
+      if (kind === 'full' && TERRAIN.clefts.length) showMessage(`☠ ${TERRAIN.clefts.length} clefts torn open — they'll crawl out of those`, 2600);
+    };
+  } else {
+    // ground: procedural flagstones baked per map (dark grout, teal slabs)
+    const gGeo = new THREE.PlaneGeometry(ARENA_HALF * 2 + 8, ARENA_HALF * 2 + 8);
+    const gMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: flagstoneTexture(cfg.floor, cfg.grout), roughness: 1 });
+    const ground = new THREE.Mesh(gGeo, gMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    worldGroup.add(ground);
+  }
 
   // walls
   const wallMat = new THREE.MeshStandardMaterial({ color: cfg.wall, roughness: 0.95 });
@@ -1584,84 +1802,24 @@ function buildMap(mapKey) {
   mkWall(-ARENA_HALF - 0.5, 0, wallT, ARENA_HALF * 2 + 2);
   mkWall(ARENA_HALF + 0.5, 0, wallT, ARENA_HALF * 2 + 2);
   dressWalls();
-  scatterRubble();
+  if (!cfg.terrain && !cfg.flash) scatterRubble();
 
-  // ---- GATES (north + west + south + east): basalt gothic arches ----
-  // The horde pours from all four; counts stay the same, spawns split evenly.
-  gatePos.set(0, 0, -ARENA_HALF + 1.2);
-  const signCanvas = document.createElement('canvas'); signCanvas.width = 256; signCanvas.height = 64;
-  const sctx = signCanvas.getContext('2d');
-  sctx.fillStyle = '#100'; sctx.fillRect(0, 0, 256, 64);
-  sctx.fillStyle = '#f33'; sctx.font = 'bold 34px sans-serif'; sctx.textAlign = 'center';
-  sctx.fillText('☠ DEAD GATE ☠', 128, 44);
-  const signTex = new THREE.CanvasTexture(signCanvas);
-  const signGeo = new THREE.PlaneGeometry(6, 1.5);
-  const signMat = new THREE.MeshBasicMaterial({ map: signTex });
-  const GATE_DEFS = [
-    { x: 0, z: -ARENA_HALF + 1.2, rot: 0, fx: 0, fz: 1 },            // north
-    { x: 0, z: ARENA_HALF - 1.2, rot: Math.PI, fx: 0, fz: -1 },      // south
-    { x: -ARENA_HALF + 1.2, z: 0, rot: Math.PI / 2, fx: 1, fz: 0 },  // west
-    { x: ARENA_HALF - 1.2, z: 0, rot: -Math.PI / 2, fx: -1, fz: 0 }, // east
-  ];
-  for (const gd of GATE_DEFS) gates.push(buildGate(gd, signGeo, signMat));
-  // north stays the primary: every legacy gatePos/glow/mesh reader keeps working
-  gatePos.copy(gates[0].pos);
-  gateMesh = gates[0].mesh; gateGlow = gates[0].glow; gateShimmer = gates[0].shimmer;
-  // braziers: gate flanks + south corners (decor only, no collision)
-  addTorch(-5.5, -24); addTorch(5.5, -24);
-  addTorch(-20, 22); addTorch(20, 22);
-  addGlowPool(0, gatePos.z + 2.5, 11, 0xff4422, 0.5);
-  for (const t of torches) addGlowPool(t.x, t.z, 7, 0xff8833, 0.45);
+  // No fixed gates on any map: the horde climbs out of clefts (Shifting
+  // Grounds) or cracks it tears in the floor (Flash Floor).
 
-  // ---- map-specific obstacles ----
-  if (mapKey === 'graveyard') {
-    const stoneMat = 0x6a7075;
-    const spots = [[-10, -6], [-4, -10], [5, -8], [11, -4], [-14, 4], [-6, 2], [0, 6], [8, 4], [15, 8], [-12, 14], [4, 14], [12, 16], [-3, -16], [7, -18], [-18, -12], [19, -12]];
-    for (const [x, z] of spots) addObstacle(x, z, 1.6, 1.4, 0.7, stoneMat, 0, 'tomb');
-    const treeM = new THREE.MeshStandardMaterial({ color: 0x2a1e14, roughness: 1 });
-    const deadTree = (x, z, flip) => {
-      const t = addObstacle(x, z, 1.0, 5, 1.0, 0x3a2a1a);
-      const s = flip ? -1 : 1;
-      const b1 = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 1.7, 6), treeM);
-      b1.position.set(s * 0.55, 1.3, 0); b1.rotation.z = s * -0.7; t.add(b1);
-      const b2 = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 1.3, 6), treeM);
-      b2.position.set(s * -0.45, 1.9, 0.1); b2.rotation.z = s * 0.8; t.add(b2);
-    };
-    deadTree(-18, -2, false); deadTree(18, 2, true);
-    addObstacle(0, -2, 2.2, 1.0, 2.2, 0x4a5a4a, 0, 'crypt'); // crypt
-  } else if (mapKey === 'city') {
-    addObstacle(-12, -12, 8, 6, 7, 0x4a4a55, 0, 'windows');
-    addObstacle(12, -12, 8, 7, 7, 0x55505a, 0, 'windows');
-    addObstacle(-14, 8, 7, 5, 9, 0x50505c, 0, 'windows');
-    addObstacle(13, 9, 9, 6, 6, 0x484852, 0, 'windows');
-    addObstacle(0, 2, 5, 4, 5, 0x5a5a66, 0, 'windows');
-    addObstacle(-4, 18, 6, 4, 3, 0x44444e, 0, 'windows');
-    addObstacle(8, 19, 4, 3.5, 4, 0x44444e, 0, 'windows');
-    addObstacle(-6, -3, 3.2, 1.2, 1.6, 0x772222, 0x220000, 'car'); // burnt cars
-    addObstacle(7, -2, 3.2, 1.2, 1.6, 0x224477, 0x000022, 'car');
-  } else {
-    // desert: rocks + crates, mostly open
-    addObstacle(-10, -8, 3, 2, 3, 0x7a6a55, 0, 'crate');
-    addObstacle(10, -6, 2.4, 1.6, 2.4, 0x7a6a55, 0, 'crate');
-    addObstacle(-6, 8, 2.2, 2.2, 2.2, 0x9a7a45, 0, 'crate');
-    addObstacle(6, 10, 2.2, 2.2, 2.2, 0x9a7a45, 0, 'crate');
-    addObstacle(0, 16, 4, 1.6, 2, 0x6a5a3a, 0, 'crate');
-    const cactus = (x, z) => {
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.6, 3.4, 8),
-        new THREE.MeshStandardMaterial({ color: 0x2a7a3a, roughness: 0.9 }));
-      m.position.set(x, 1.7, z); m.castShadow = true; worldGroup.add(m);
-      const am = new THREE.MeshStandardMaterial({ color: 0x2a7a3a, roughness: 0.9 });
-      const s = x > 0 ? -1 : 1; // arms alternate sides
-      const a1 = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 1.0, 8), am);
-      a1.rotation.z = Math.PI / 2; a1.position.set(s * 0.7, 0.3, 0); m.add(a1);
-      const a2 = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.9, 8), am);
-      a2.position.set(s * 1.1, 0.75, 0); m.add(a2);
-      obstacles.push({ x, z, hx: 0.6, hz: 0.6, mesh: m });
-    };
-    cactus(-18, 6); cactus(18, -14); cactus(-16, -18); cactus(16, 16); cactus(0, -8);
-  }
+  // (no props on either map: the voxel columns are the cover, and the
+  // light floor has to stay readable)
+
 
   createPlayer();
+  if (tOn()) {
+    // hunters stay visible behind tall columns: the team ring draws on top
+    for (const p of players) {
+      if (!p || !p.ring) continue;
+      p.ring.material.depthTest = false; p.ring.material.opacity = 0.75; p.ring.renderOrder = 10;
+      p.group.position.y = groundY(p.group.position.x, p.group.position.z);
+    }
+  }
 }
 
 // ============ HAND WEAPONS (a visible model per weapon, held at the hip) ============
@@ -2044,7 +2202,7 @@ function spawnZombie(forceType, atPos) {
   const mouth = gateSpawn(gt);
   const sx = atPos ? atPos.x + (Math.random() - 0.5) * 2 : mouth.x;
   const sz = atPos ? atPos.z + (Math.random() - 0.5) * 2 : mouth.z;
-  g.position.set(sx, 0, sz);
+  g.position.set(sx, groundY(sx, sz), sz);
   g.rotation.y = Math.PI; // facing player (+z)
   scene.add(g);
   zombies.push({
@@ -2055,6 +2213,9 @@ function spawnZombie(forceType, atPos) {
     type, scoreMult, spitCd: 1.5 + Math.random() * 1.5, core, id: ++ZID,
     dashCd, dashT, leapCd, leapT, leapDur, leaping, leapFrom, leapTo, healCd
   });
+  // out of a cleft: start below ground and claw up (see updateZombies)
+  if (gt.cleft && !atPos) { const nz = zombies[zombies.length - 1]; nz.emerge = nz.emergeDur = 0.9; nz.emergeDepth = 2.2; nz.gy = groundY(sx, sz); g.position.y = nz.gy - 2.2; }
+  if (gt.crack && !atPos) addCrack(sx, sz, false);
   // gate pulse
   if (gt.glow) gt.glow.intensity = 5;
 }
@@ -2320,7 +2481,7 @@ function spawnBoss(kind) {
 
   // bosses lumber out of a random gate too (each one its own entrance)
   const bgt = pickGate(), bmouth = gateSpawn(bgt);
-  g.position.set(bmouth.x, 0, bmouth.z);
+  g.position.set(bmouth.x, groundY(bmouth.x, bmouth.z), bmouth.z);
   g.rotation.y = Math.PI;
   scene.add(g);
   zombies.push({
@@ -2332,6 +2493,8 @@ function spawnBoss(kind) {
     spitCd: 2, tpCd: 4 + Math.random() * 2, phaseCd: 7, invisible: false, sumCd: 5, id: ++ZID
   });
   if (bgt.glow) bgt.glow.intensity = 6;
+  if (bgt.cleft) { const bz = zombies[zombies.length - 1]; bz.emerge = bz.emergeDur = 1.4; bz.emergeDepth = 3.4; bz.gy = g.position.y; g.position.y -= 3.4; }
+  if (bgt.crack && simHost()) addCrack(bmouth.x, bmouth.z, true);
   sfx.boss();
 }
 
@@ -2428,7 +2591,10 @@ function fireWeapon(p) {
 
   const dir = p.aim.clone(); dir.y = 0; dir.normalize();
   const start = p.group.position.clone().add(dir.clone().multiplyScalar(1.1));
-  start.y = 1.2;
+  const feet = tOn() ? p.group.position.y : 0;
+  start.y = feet + 1.2;
+  // high ground: +20% range per level you stand above the floor
+  const rangeM = 1 + 0.2 * Math.max(0, Math.round(feet));
   for (let i = 0; i < w.pellets; i++) {
     const spread = w.spread;
     const a = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 2 * spread;
@@ -2437,7 +2603,7 @@ function fireWeapon(p) {
     const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: w.color }));
     mesh.position.copy(start);
     scene.add(mesh);
-    bullets.push({ mesh, vel: v, life: w.range / w.bulletSpeed, damage: w.damage, kind: w.kind, blast: w.blast || 0, pierce: w.pierce || 0, hit: [], boom: false, wi: p.weaponIndex, phaze: !!w.wallIgnore });
+    bullets.push({ mesh, vel: v, life: w.range * rangeM / w.bulletSpeed, damage: w.damage, kind: w.kind, blast: w.blast || 0, pierce: w.pierce || 0, hit: [], boom: false, wi: p.weaponIndex, phaze: !!w.wallIgnore });
   }
   if (w.kind === 'gun' || w.kind === 'rocket') { p.flash.visible = true; p.flashT = 0.06; }
   if (p === player) {
@@ -2465,7 +2631,7 @@ function throwGrenade(p, power) {
   if (p === player) sfx.shoot(p.weaponIndex);
   const dir = p.aim.clone(); dir.y = 0; dir.normalize();
   const start = p.group.position.clone().add(dir.clone().multiplyScalar(1.0));
-  start.y = 1.2;
+  start.y = (tOn() ? p.group.position.y : 0) + 1.2;
   const spd = 8 + 16 * power, vy0 = 7 + 4 * power;
   const v = new THREE.Vector3(dir.x * spd, 0, dir.z * spd);
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 8),
@@ -2531,6 +2697,7 @@ function clampToArena(p, r) {
   p.z = Math.max(-ARENA_HALF + r, Math.min(ARENA_HALF - r, p.z));
 }
 function resolveObstacles(p, r) {
+  if (tOn()) TERRAIN.resolve(p, r); // columns > 1 step above your feet are walls
   for (const ob of obstacles) {
     const cx = Math.max(ob.x - ob.hx, Math.min(ob.x + ob.hx, p.x));
     const cz = Math.max(ob.z - ob.hz, Math.min(ob.z + ob.hz, p.z));
@@ -2636,20 +2803,32 @@ function startRound(n) {
     G.bossCounter += nBoss;
   }
   G.bossSpawnTimer = 2.5;
-  const count = Math.round((G.isBossRound ? (3 + n * 1.2) : (5 + n * 2.5)) + (teamN - 1) * 3);
+  G.quakeT = 12 + Math.random() * 6; // first aftershock of the wave (Shifting Grounds)
+  const mcfg = MAPS[G.mapKey] || {};
+  const count = Math.max(3, Math.round(((G.isBossRound ? (3 + n * 1.2) : (5 + n * 2.5)) + (teamN - 1) * 3) * (mcfg.countMult || 1)));
   G.spawnQueue = count;
-  G.spawnInterval = Math.max(0.28, 1.35 - n * 0.12);
+  G.spawnInterval = Math.max(0.28, 1.35 - n * 0.12) * (mcfg.spawnMult || 1);
+  G.collectMode = false;
+  let flashPlan = null;
+  if (fOn()) {
+    flashPlan = FLASH.startWave(n, alivePlayers().map((q) => q.group.position));
+    G.collectMode = flashPlan.collect;
+  }
   G.spawnTimer = 0.5;
   if (G.isBossRound) {
     const names = G.bossQueue.map((k) => BOSS_KINDS[k]).join(' + ');
     showBanner(`⚠ BOSS — ROUND ${n} ⚠`, 2600);
-    showMessage(`☠ ${count} zombies plus ${names} from the GATES…`, 3000);
+    showMessage(`☠ ${count} zombies plus ${names} from the ${tOn() ? "CLEFTS" : "CRACKS"}…`, 3000);
   } else {
     showBanner(`ROUND ${n}`, 2200);
-    showMessage(`☠ ${count} zombies incoming from the GATES!`, 2600);
+    showMessage(`☠ ${count} zombies incoming from the ${tOn() ? "CLEFTS" : "CRACKS"}!`, 2600);
   }
   sfx.round();
+  if (flashPlan) announceFlash(flashPlan, n, count);
   if (isHost()) netEv({ kind: 'round', n, boss: G.isBossRound, names: G.isBossRound ? G.bossQueue.map((k) => BOSS_KINDS[k]).join(' + ') : '' });
+  // co-op: guests rebuild this wave's floor from the same seed
+  if (isHost() && flashPlan) netEv({ kind: 'flash', r: n, seed: flashPlan.seed, name: flashPlan.name, count,
+    hunters: alivePlayers().map((q) => ({ x: +q.group.position.x.toFixed(2), z: +q.group.position.z.toFixed(2) })) });
   updateHUD();
 }
 function setPlayerWeapon(p, i) {
@@ -2696,7 +2875,8 @@ function switchWeapon(i) {
 function updateHUD() {
   document.getElementById('hud-round').textContent = G.isBossRound ? `ROUND ${G.round} 👹` : `ROUND ${G.round}`;
   const left = zombies.length + G.spawnQueue + (G.bossQueue || []).length;
-  document.getElementById('hud-zombies').textContent = `🧟 ${left} left`;
+  document.getElementById('hud-zombies').textContent = (G.collectMode && fOn())
+    ? `🟦 ${FLASH.bluesLeft()} left` : `🧟 ${left} left`;
   document.getElementById('hud-score').textContent = `SCORE ${G.score}`;
   document.getElementById('hud-kills').textContent = `KILLS ${G.kills}`;
   document.getElementById('hud-map').textContent = MAPS[G.mapKey].label + (DG().short ? ' • ' + DG().short : '');
@@ -2828,10 +3008,11 @@ window.startGame = function (mapKey, fromNet) {
   window.__lastStart = now;
   ac();
   if (isNet() && !fromNet) netLeave();
-  G.mapKey = mapKey || 'graveyard';
+  G.mapKey = MAPS[mapKey] ? mapKey : 'shift';
   G.diff = isNet() ? (NET.diffPick || 0) : (window.__diffSolo || 0);
   NET.mapPick = G.mapKey;
   NET.snapTimer = 0; NET.inTimer = 0; NET.pendingWsel = -1; NET.seq = 0;
+  NET.inSq = 0; NET.pred = []; NET.lastSig = ''; NET.clockOff = undefined;
   try {
     const veil = document.getElementById('host-shop-veil');
     if (veil) veil.style.display = 'none';
@@ -2934,9 +3115,9 @@ window.exitToMenu = function () {
 window.showRoom = function () {
   ac();
   try { if (isNet()) netLeave(); } catch (e) {}
-  G.mapKey = 'graveyard';
+  G.mapKey = 'flash';
   resetWeapons();
-  buildMap('graveyard');
+  buildMap('flash');
   menuEl.style.display = 'none';
   gameoverEl.style.display = 'none';
   hudEl.style.display = 'none';
@@ -3228,6 +3409,8 @@ const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
 function updateAim() {
   raycaster.setFromCamera(mouseNDC, camera);
+  // aim on the plane you stand on, so raised ground doesn't skew the angle
+  groundPlane.constant = (tOn() && player) ? -player.group.position.y : 0;
   const pt = new THREE.Vector3();
   if (raycaster.ray.intersectPlane(groundPlane, pt)) {
     aimPoint.copy(pt);
@@ -3248,7 +3431,7 @@ function updateAim() {
     const gp = player && AW(player)[player.weaponIndex];
     if (gp && gp.kind === 'grenade' && player.alive && !player.ghost &&
         (G.state === 'playing' || G.state === 'intermission') &&
-        (keys['Space'] || G.mouseFireHeld)) {
+        G.mouseFireHeld) {
       if (simHost()) ch = (player.charging || player.chargeT > 0) ? Math.min(1, player.chargeT / 1.2) : 0;
       else {
         G.grenHold = Math.min(1.2, (G.grenHold || 0) + 0.016);
@@ -3265,7 +3448,7 @@ function updateAim() {
 function playerInput(p) {
   // local keyboard/mouse for your own hunter, net buffer for mates (host sim)
   if (p === player) {
-    return { keys, ax: 0, az: 0, fire: !!(keys['Space'] || G.mouseFireHeld), wsel: -1 };
+    return { keys, ax: 0, az: 0, fire: !!G.mouseFireHeld, wsel: -1 };
   }
   const n = p.net || {};
   return { keys: n.keys || {}, ax: n.ax || 0, az: n.az === undefined ? -1 : n.az, fire: !!n.fire, wsel: (n.wsel === undefined ? -1 : n.wsel) };
@@ -3281,15 +3464,91 @@ function updatePlayerOne(p, inp, dt) {
   if (K.KeyA || K.ArrowLeft) mx -= 1;
   if (K.KeyD || K.ArrowRight) mx += 1;
   const len = Math.hypot(mx, mz);
+  const pos = p.group.position;
+  // jump: everything below works on the feet-on-ground height; the hop is
+  // added back on top at the end, so collisions never use the air height
+  if (p.jumpH > 0) pos.y -= p.jumpH;
+  if (!tOn()) pos.y = 0;
+  // mid-climb (feet still below the step you walked onto) you move slower
+  const climbing = tOn() && pos.y < groundY(pos.x, pos.z) - 0.15;
   if (len > 0) {
     mx /= len; mz /= len;
-    p.group.position.x += mx * p.speed * dt;
-    p.group.position.z += mz * p.speed * dt;
+    const spd = p.speed * (climbing ? 0.55 : 1);
+    pos.x += mx * spd * dt;
+    pos.z += mz * spd * dt;
   }
-  clampToArena(p.group.position, p.radius);
-  resolveObstacles(p.group.position, p.radius);
+  clampToArena(pos, p.radius);
+  resolveObstacles(pos, p.radius);
+  if (tOn()) pos.y = settleY(pos.y, pos.x, pos.z, dt);
+  // Space: hop (press again only after landing)
+  const jumpKey = !!K.Space;
+  if (jumpKey && !p.jumpHeld && !ghost && !(p.jumpH > 0) && !climbing) {
+    p.jumpV = JUMP_V; p.jumpH = 0.001;
+    if (p === player) beep(420, 0.07, 'square', 0.035, 620);
+  }
+  p.jumpHeld = jumpKey;
+  if (p.jumpH > 0) {
+    p.jumpV -= JUMP_G * dt;
+    p.jumpH += p.jumpV * dt;
+    if (p.jumpH <= 0) { p.jumpH = 0; p.jumpV = 0; burst(pos.clone(), 0x8899aa, 0.25); }
+  }
+  pos.y += p.jumpH || 0;
 
   if (ghost) return; // ghosts drift but can't shoot, grab coins, or swap weapons
+
+  // Flash Floor: RED burns unless you're mid-jump, GREEN patches you up a
+  // little, BLUE tiles pay out when you step on them.
+  if (fOn()) {
+    const air = (p.jumpH || 0) > 0.25;
+    if (!air && FLASH.live() && FLASH.isRed(pos.x, pos.z) && p.hurtCd <= 0) {
+      hurtPlayer(zdmg(7 + G.round * 0.5), null, p);
+      p.hurtCd = 0.45;
+      burst(pos.clone(), 0xff3a1a, 0.5);
+      if (p === player && !G.redWarned) { G.redWarned = true; showMessage('🟥 RED burns — jump it (SPACE) or get onto GREEN', 2200); }
+      if (!p.alive) return;
+    }
+    if (!air && FLASH.isGreen(pos.x, pos.z) && p.hp < p.maxHp) {
+      p.healAcc = (p.healAcc || 0) + 4 * dt;
+      if (p.healAcc >= 1) { const h = Math.floor(p.healAcc); p.healAcc -= h; p.hp = Math.min(p.maxHp, p.hp + h); updateHUD(); }
+    }
+    if (!air && G.collectMode && FLASH.collectAt(pos.x, pos.z)) {
+      G.score += Math.round(60 * (MAPS[G.mapKey].scoreMult || 1));
+      burst(pos.clone(), 0x3aa8ff, 0.7);
+      const left = FLASH.bluesLeft();
+      if (p === player) { pickupLog(left ? `🟦 ${left} to go` : '🟦 all collected!'); sfx.pickup(); }
+      updateHUD();
+    }
+  }
+
+  // terrain traps: a column rising into a wall under you crushes + throws you
+  // off; lava burns while you stand in it. Both are telegraphed by the shift.
+  if (tOn()) {
+    if (TERRAIN.crushing(pos.x, pos.z) && p.crushId !== TERRAIN.shiftId) {
+      p.crushId = TERRAIN.shiftId;
+      p.hurtCd = 0;
+      hurtPlayer(Math.round(p.maxHp * 0.3), null, p);
+      burst(pos.clone(), 0xff2222, 1.1);
+      if (p === player) { G.shake = Math.min(1, G.shake + 0.6); showMessage('💥 CRUSHED! Get off the RED tiles when the ground shifts', 2400); }
+      if (!p.alive) return;
+    }
+    if (TERRAIN.isLava(pos.x, pos.z) && pos.y < groundY(pos.x, pos.z) + 0.3) {
+      if (p.hurtCd <= 0) {
+        hurtPlayer(zdmg(3 + G.round * 0.3), null, p);
+        burst(pos.clone(), 0xff7a22, 0.4);
+        if (p === player && !G.lavaWarned) { G.lavaWarned = true; showMessage('🔥 LAVA burns — get out!', 1800); }
+      }
+      if (!p.alive) return;
+    }
+    // dropped off a cliff with no way back up (sealed sinkhole / dead-end ledge)
+    if (TERRAIN.trapped(pos.x, pos.z) && pos.y < groundY(pos.x, pos.z) + 0.1) {
+      p.trapT = (p.trapT || 0) + dt;
+      if (!p.trapMsg && p === player) {
+        p.trapMsg = true;
+        showMessage('🕳 No way back up! Hold out — the ground will shift and break you free', 2800);
+      }
+      if (p.trapT > 10 && G.state === 'playing' && !G.quakeFor) { G.quakeFor = p; G.quakeT = 0; p.trapT = 0; }
+    } else if (TERRAIN.state === 'idle') { p.trapT = 0; p.trapMsg = false; }
+  }
 
   if (p.hurtCd > 0) p.hurtCd -= dt;
   if (p.flashT > 0) { p.flashT -= dt; if (p.flashT <= 0) p.flash.visible = false; }
@@ -3327,6 +3586,8 @@ function updatePlayerOne(p, inp, dt) {
 }
 
 function updateZombies(dt) {
+  // collect waves: the horde keeps trickling in until the last blue is taken
+  if (G.collectMode && G.state === 'playing' && G.spawnQueue <= 0 && zombies.length < Math.min(12, 3 + G.round)) G.spawnQueue = 1;
   // spawning from gate
   if (G.state === 'playing' && G.spawnQueue > 0) {
     G.spawnTimer -= dt;
@@ -3351,6 +3612,33 @@ function updateZombies(dt) {
       updateHUD();
     }
   }
+  // Shifting Grounds aftershocks (round 2+): mid-wave, a disc of ground near a
+  // hunter re-forms. Red tiles = a wall is coming up there; zombies caught in
+  // it get crushed too, so you can lure them in.
+  // A hunter stuck at the bottom of a cliff for a while gets one early,
+  // centred on them: the re-formed ground always opens a way out.
+  if (tOn() && G.state === 'playing' && (G.round >= 2 || G.quakeFor) && TERRAIN.state === 'idle') {
+    if (G.quakeT === undefined) G.quakeT = 14;
+    G.quakeT -= dt;
+    if (G.quakeT <= 0) {
+      const ps = alivePlayers();
+      const rescue = G.quakeFor && ps.includes(G.quakeFor) ? G.quakeFor : null;
+      const c = rescue || ps[(Math.random() * ps.length) | 0];
+      G.quakeFor = null;
+      if (c) {
+        const cp = c.group.position;
+        const j = rescue ? 0 : 6;
+        TERRAIN.generateLocal(G.round, cp.x + (Math.random() - 0.5) * j, cp.z + (Math.random() - 0.5) * j,
+          8 + Math.min(4, G.round * 0.3), [cp, ...ps.filter((q) => q !== c).map((q) => q.group.position)]);
+        TERRAIN.beginShift('local');
+        netEv({ kind: 'terrain', d: TERRAIN.exportShift(), k: 'local' });
+        showBanner('⚠ AFTERSHOCK', 1400);
+        showMessage(rescue ? 'The ground is breaking open — climb out, mind the RED tiles!'
+          : 'Get off the RED tiles — and drag the horde onto them!', 1800);
+      }
+      G.quakeT = Math.max(12, 24 - G.round * 0.6) + Math.random() * 8;
+    }
+  }
   if (gateGlow && gateGlow.intensity > 2.2) gateGlow.intensity += (2.2 - gateGlow.intensity) * dt * 4;
   for (const gt of gates) {
     if (gt.glow && gt.glow !== gateGlow && gt.glow.intensity > 2.2) {
@@ -3363,6 +3651,47 @@ function updateZombies(dt) {
     const zp = z.group.position;
     const tgt = nearestPlayer(zp);
     const pp = tgt ? tgt.group.position : null;
+    if (z.gy === undefined) z.gy = groundY(zp.x, zp.z);
+    // clawing up out of a cleft: rise, shudder, no moving or biting yet
+    if (z.emerge > 0) {
+      z.emerge -= dt;
+      const f = Math.max(0, z.emerge) / (z.emergeDur || 0.9);
+      z.gy = groundY(zp.x, zp.z);
+      zp.y = z.gy - (z.emergeDepth || 2.2) * f;
+      z.group.rotation.z = Math.sin(z.emerge * 40) * 0.1 * f;
+      if (z.emerge <= 0) { zp.y = z.gy; z.group.rotation.z = 0; burst(zp.clone(), 0xff5533, z.isBoss ? 1.4 : 0.7); }
+      z.hpFg.lookAt(camera.position); z.hpBg.lookAt(camera.position);
+      continue;
+    }
+    // Terrain traps hit the horde as hard as hunters: zombies don't read the
+    // warning tiles, so luring them onto RED / ORANGE ground is a real tactic.
+    if (tOn() && !z.leaping) {
+      // lava: they wade straight in, catch fire and keep burning after leaving
+      if (TERRAIN.isLava(zp.x, zp.z) && zp.y < z.gy + 0.4) z.burnT = 1.6;
+      if (z.burnT > 0) {
+        const inLava = TERRAIN.isLava(zp.x, zp.z);
+        z.burnT -= dt;
+        z.hp -= z.maxHp * (z.isBoss ? 0.05 : (inLava ? 0.4 : 0.2)) * dt;
+        if (Math.random() < dt * 8) burst(zp.clone(), 0xff7a22, 0.35);
+        if (z.bodyMat && !(z.flash > 0)) z.bodyMat.color.copy(z.baseColor).lerp(LAVA_TINT, 0.45 + 0.25 * Math.sin(performance.now() * 0.02));
+        if (z.burnT <= 0 && z.bodyMat) z.bodyMat.color.copy(z.baseColor);
+        if (z.hp <= 0) { G.trapKills = (G.trapKills || 0) + 1; killZombie(i); continue; }
+      }
+      // crushed by a column rising into a wall: flattened outright (bosses shrug most of it)
+      if (TERRAIN.crushing(zp.x, zp.z) && z.crushId !== TERRAIN.shiftId) {
+        z.crushId = TERRAIN.shiftId;
+        z.hp -= z.isBoss ? z.maxHp * 0.25 : z.hp + 1;
+        z.flash = 0.2;
+        burst(zp.clone(), 0xff2222, 1.2);
+        if (z.hp <= 0) { G.trapKills = (G.trapKills || 0) + 1; killZombie(i); continue; }
+      }
+      // heaving ground knocks them off their feet for a moment
+      if (TERRAIN.heaving(zp.x, zp.z) && z.heaveId !== TERRAIN.shiftId) {
+        z.heaveId = TERRAIN.shiftId;
+        z.stunT = z.isBoss ? 0.3 : 0.9;
+      }
+    }
+    // (Flash Floor: the light tiles only hurt hunters — zombies walk the red freely)
     if (z.flash > 0) {
       z.flash -= dt;
       z.bodyMat.color.copy(z.baseColor).lerp(new THREE.Color(0xffffff), Math.max(0, z.flash * 5));
@@ -3412,6 +3741,7 @@ function updateZombies(dt) {
             const ta = Math.random() * Math.PI * 2, tr = 6 + Math.random() * 3;
             zp.x = pp.x + Math.sin(ta) * tr; zp.z = pp.z + Math.cos(ta) * tr;
             clampToArena(zp, z.radius);
+            if (tOn()) { z.gy = groundY(zp.x, zp.z); zp.y = z.gy; }
             resolveObstacles(zp, z.radius);
             burst(zp.clone(), 0x33aaff, 1.2);
             sfx.blink();
@@ -3461,14 +3791,17 @@ function updateZombies(dt) {
             zp.x = z.leapFrom.x + (z.leapTo.x - z.leapFrom.x) * ph;
             zp.z = z.leapFrom.z + (z.leapTo.z - z.leapFrom.z) * ph;
           }
-          z.group.position.y = Math.sin(ph * Math.PI) * 2.5;
-          if (ph >= 1) { z.leaping = false; z.group.position.y = 0; burst(zp.clone(), 0x2a9a8a, 0.6); }
+          // pounces clear any column: arc from take-off height to landing height
+          const y0 = z.leapY0 || 0, y1 = groundY(zp.x, zp.z);
+          z.group.position.y = y0 + (y1 - y0) * ph + Math.sin(ph * Math.PI) * (2.5 + Math.max(0, y1 - y0));
+          if (ph >= 1) { z.leaping = false; z.gy = y1; z.group.position.y = y1; burst(zp.clone(), 0x2a9a8a, 0.6); }
           advance = 0;
         } else if (z.leapCd <= 0 && dist > 5 && dist < 20) {
           z.leaping = true; z.leapT = 0; z.leapDur = 0.55;
           z.leapCd = 4;
           z.leapFrom = zp.clone();
           z.leapTo = pp.clone();
+          z.leapY0 = z.gy || 0;
           sfx.blink();
         }
       }
@@ -3495,17 +3828,29 @@ function updateZombies(dt) {
           if (z.headMat) z.headMat.opacity = op;
         } catch (e) {}
       }
+      if (z.stunT > 0) { z.stunT -= dt; advance = 0; z.group.rotation.z = Math.sin(z.stunT * 30) * 0.15; }
       if (dist > 0.001) {
         toP.normalize();
+        // terrain: follow the flow field around walls and up stairs
+        // (spitters backing off still retreat straight away from you)
+        let mv = toP;
+        let climbSlow = 1;
+        if (tOn() && !z.leaping) {
+          if (advance > 0) {
+            const st = TERRAIN.steer(zp.x, zp.z);
+            if (st) mv = new THREE.Vector3(st.x, 0, st.z);
+          }
+          if (z.gy < groundY(zp.x, zp.z) - 0.15) climbSlow = 0.6;
+        }
         // wobble for zombie feel
         z.wob += dt * 3;
         const wx = Math.sin(z.wob) * 0.35;
-        const side = new THREE.Vector3(-toP.z, 0, toP.x).multiplyScalar(wx);
-        zp.add(toP.clone().multiplyScalar(z.speed * advance * dt));
+        const side = new THREE.Vector3(-mv.z, 0, mv.x).multiplyScalar(wx);
+        zp.add(mv.clone().multiplyScalar(z.speed * advance * climbSlow * dt));
         zp.add(side.clone().multiplyScalar(dt));
-        z.group.rotation.y = Math.atan2(toP.x, toP.z);
+        z.group.rotation.y = Math.atan2(mv.x, mv.z);
         // zombie walk bob (leapers own their arc mid-pounce)
-        if (!z.leaping) z.group.position.y = Math.abs(Math.sin(z.wob * 2)) * 0.08;
+        if (!z.leaping) z.group.position.y = (z.gy || 0) + Math.abs(Math.sin(z.wob * 2)) * 0.08;
         // shamble stride: legs alternate, arms counter-swing, torso sways
         // (added on top of each breed's rest pose in userData.rx)
         const striding = (advance > 0.1 || advance < -0.1) ? 1 : 0;
@@ -3523,9 +3868,18 @@ function updateZombies(dt) {
       }
       clampToArena(zp, z.radius);
       if (!z.leaping) resolveObstacles(zp, z.radius); // pounces sail over cover
+      if (tOn() && !z.leaping) {
+        const oldGy = z.gy || 0;
+        z.gy = settleY(oldGy, zp.x, zp.z, dt);
+        zp.y += z.gy - oldGy;
+      }
+      // melee only lands within one level: high ground is a real refuge
+      // (a hunter at the top of a jump is out of reach too)
+      const sameLevel = (!tOn() || !pp || Math.abs((z.gy || 0) - (pp.y - ((tgt && tgt.jumpH) || 0))) < 1.3) &&
+        !(tgt && tgt.jumpH > 0.7);
 
       // bomber detonates instead of melee (hurts player + chain-hits zombies)
-      if (z.type === 'bomber' && dist < 1.8) {
+      if (z.type === 'bomber' && dist < 1.8 && sameLevel) {
         const bp = zp.clone();
         scene.remove(z.group);
         zombies.splice(i, 1);
@@ -3535,7 +3889,7 @@ function updateZombies(dt) {
       }
       // attack nearest hunter on contact (boss has longer reach)
       const reach = z.isBoss ? 2.2 : 1.35;
-      if (tgt && dist < reach && z.attackCd <= 0 && tgt.hurtCd <= 0) {
+      if (tgt && dist < reach && sameLevel && z.attackCd <= 0 && tgt.hurtCd <= 0) {
         z.attackCd = 0.9;
         z.swingT = 0.35; // wind up the hands
         const kbAmt = z.isBoss ? BOSS_DEF[z.bossKind || 0].touch : 0.7;
@@ -3570,9 +3924,20 @@ function updateZombies(dt) {
   }
 
   // round cleared? (regulars + boss all dead). HP does NOT recover — find medkits.
-  if (G.state === 'playing' && G.spawnQueue <= 0 && (G.bossQueue || []).length <= 0 && zombies.length === 0) {
+  const hordeDown = G.spawnQueue <= 0 && (G.bossQueue || []).length <= 0 && zombies.length === 0;
+  const bluesDone = G.collectMode && fOn() && FLASH.bluesLeft() === 0;
+  if (G.state === 'playing' && (G.collectMode ? bluesDone : hordeDown)) {
+    if (G.collectMode) {
+      // objective met: the floor swallows whatever is left of the horde
+      for (const z of zombies) { burst(z.group.position.clone(), 0x3aa8ff, 0.8); scene.remove(z.group); }
+      zombies.length = 0;
+      G.spawnQueue = 0;
+      G.collectMode = false;
+    }
     G.state = 'intermission';
     G.interTimer = 5;
+    // Shifting Grounds: longer break — telegraph, then the floor re-forms
+    if (tOn()) { G.interTimer = 7.5; G.shiftDelay = 1.2; }
     const bonus = 50 + G.round * 10;
     G.score += bonus;
     const cash = Math.round((25 + G.round * 5) * DG().coinM * LOOT_PACE);
@@ -3585,6 +3950,18 @@ function updateZombies(dt) {
     updateHUD();
   } else if (G.state === 'intermission') {
     G.interTimer -= dt;
+    if (tOn() && G.shiftDelay > 0) {
+      G.shiftDelay -= dt;
+      if (G.shiftDelay <= 0 && TERRAIN.state !== 'idle') G.shiftDelay = 0.1; // let an aftershock finish
+      else if (G.shiftDelay <= 0) {
+        const hunters = alivePlayers().map((q) => q.group.position);
+        const name = TERRAIN.generate(G.round + 1, hunters);
+        TERRAIN.beginShift('full');
+        netEv({ kind: 'terrain', d: TERRAIN.exportShift(), k: 'full' });
+        showBanner(`⚠ THE GROUND SHIFTS — ${name}`, 2400);
+        showMessage('RED = wall rising (crush) • ORANGE = lava • move!', 2600);
+      }
+    }
     if (Math.ceil(G.interTimer) > 0) showMessage(`Next wave in ${Math.ceil(G.interTimer)}… spend $ in the shop (\`)!`, 600);
     if (G.interTimer <= 0) startRound(G.round + 1);
   }
@@ -3606,8 +3983,9 @@ function updateBullets(dt) {
     if (!dead && b.grav) {
       b.vy -= b.grav * dt;
       p.y += b.vy * dt;
-      if (p.y <= 0.15) {
-        p.y = 0.15;
+      const floorY = groundY(p.x, p.z) + 0.15;
+      if (p.y <= floorY) {
+        p.y = floorY;
         if (explosive) detonate(b);
         dead = true;
       }
@@ -3617,13 +3995,19 @@ function updateBullets(dt) {
       if (explosive) detonate(b);
       dead = true;
     }
+    // terrain columns taller than the shot stop it (shots from above fly over)
+    if (!dead && !b.phaze && !b.grav && tOn() && TERRAIN.blocksPoint(p.x, p.y, p.z)) {
+      if (explosive) detonate(b);
+      dead = true;
+    }
     if (!dead) {
       for (let j = zombies.length - 1; j >= 0; j--) {
         const z = zombies[j];
         const zp = z.group.position;
         const dx = p.x - zp.x, dz = p.z - zp.z;
         const hitR = z.isBoss ? 1.5 : 1.0;
-        if (dx * dx + dz * dz < hitR && p.y < 3.6) {
+        const zy = z.gy || 0;
+        if (dx * dx + dz * dz < hitR && p.y < zy + 3.6 && p.y > zy - 0.6) {
           if (z.invisible || (z.type === 'shade' && z.hidden)) continue; // phased-out wraiths and veiled shades cannot be hit
           if (explosive) { detonate(b); dead = true; break; }
           if (b.hit.indexOf(z) >= 0) continue; // already pierced: fly through
@@ -3699,6 +4083,7 @@ function explode(pos, radius, damage, opts) {
       const zp = z.group.position;
       const dx = pos.x - zp.x, dz = pos.z - zp.z;
       const rr = radius + z.radius;
+      if (tOn() && Math.abs((pos.y || 0) - zp.y) > 2.6) continue; // blasts don't reach other levels
       if (dx * dx + dz * dz < rr * rr) {
         z.hp -= damage;
         z.flash = 0.15;
@@ -3717,6 +4102,7 @@ function explode(pos, radius, damage, opts) {
       const pp = p.group.position;
       const dx = pos.x - pp.x, dz = pos.z - pp.z;
       const rr = radius + p.radius;
+      if (tOn() && Math.abs((pos.y || 0) - pp.y) > 2.6) continue;
       if (dx * dx + dz * dz < rr * rr) hurtPlayer(damage, pos, p);
     }
   }
@@ -3937,11 +4323,13 @@ function updateSpits(dt) {
     let dead = s.life <= 0;
     if (!dead && (Math.abs(p.x) > ARENA_HALF || Math.abs(p.z) > ARENA_HALF)) dead = true;
     if (!dead && pointHitsObstacle(p.x, p.z)) dead = true;
+    if (!dead && tOn() && TERRAIN.blocksPoint(p.x, p.y, p.z)) dead = true;
     if (!dead && G.state !== 'gameover') {
       for (const q of alivePlayers()) {
         const pp = q.group.position;
         const dx = p.x - pp.x, dz = p.z - pp.z;
-        if (dx * dx + dz * dz < 0.81 && p.y < 2.0) { hurtPlayer(s.damage, p, q); dead = true; break; }
+        const fy = tOn() ? pp.y : 0;
+        if (dx * dx + dz * dz < 0.81 && p.y < fy + 2.0 && p.y > fy - 0.6) { hurtPlayer(s.damage, p, q); dead = true; break; }
       }
     }
     if (dead) { scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.material.dispose(); spits.splice(i, 1); }
@@ -3953,6 +4341,7 @@ function updateMines(dt) {
     const m = mines[i];
     m.life -= dt;
     m.dot.visible = (Math.sin(t * 3 + m.seed) > -0.2);
+    if (tOn()) m.mesh.position.y = groundY(m.mesh.position.x, m.mesh.position.z) + 0.1;
     if (m.life <= 0) { scene.remove(m.mesh); mines.splice(i, 1); continue; }
     let boom = false;
     for (const z of zombies) {
@@ -3979,7 +4368,7 @@ function spitAt(z, opts, tgt) {
   const size = opts.size || 0.17;
   const count = opts.count || 1;
   const dmg = opts.damage === undefined ? zdmg(10 + G.round * 1.25) : opts.damage;
-  const from = z.group.position.clone(); from.y = 1.4;
+  const from = z.group.position.clone(); from.y = (tOn() ? (z.gy || 0) : 0) + 1.4;
   const base = tgt.group.position.clone().sub(from); base.y = 0;
   if (base.lengthSq() < 0.01) return;
   const baseA = Math.atan2(base.x, base.z);
@@ -4030,7 +4419,7 @@ function pickZombieType() {
 function burst(pos, color, size) {
   const m = new THREE.Mesh(new THREE.SphereGeometry(size || 0.4, 10, 10),
     new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 }));
-  m.position.set(pos.x, 1.1, pos.z);
+  m.position.set(pos.x, groundY(pos.x, pos.z) + 1.1, pos.z);
   scene.add(m);
   bursts.push({ mesh: m, t: 0 });
 }
@@ -4049,7 +4438,7 @@ function updateDrops(dt) {
     const d = drops[i];
     d.life -= dt; d.bob += dt * 3;
     d.mesh.rotation.y += dt * 3;
-    d.mesh.position.y = 0.4 + Math.sin(d.bob) * 0.12;
+    d.mesh.position.y = groundY(d.mesh.position.x, d.mesh.position.z) + 0.4 + Math.sin(d.bob) * 0.12;
     if (d.life <= 0) { scene.remove(d.mesh); drops.splice(i, 1); }
   }
 }
@@ -4113,32 +4502,45 @@ function updateCamera(dt) {
   if (!focus) return;
   const p = focus.group.position;
   try { fillLight.position.set(p.x, 7, p.z + 2); } catch (e) {}
-  const desired = new THREE.Vector3(p.x, 0, p.z).add(new THREE.Vector3(0, 21, 13));
+  const fy = tOn() ? p.y : 0;
+  const desired = new THREE.Vector3(p.x, fy, p.z).add(new THREE.Vector3(0, 21, 13));
   if (G.shake > 0) {
     G.shake = Math.max(0, G.shake - dt * 2);
     desired.x += (Math.random() - 0.5) * G.shake;
     desired.z += (Math.random() - 0.5) * G.shake;
   }
   camera.position.lerp(desired, 1 - Math.pow(0.001, dt));
-  look = new THREE.Vector3(p.x, 0, p.z - 2);
+  look = new THREE.Vector3(p.x, fy, p.z - 2);
   camera.lookAt(look);
 }
 
 function animate() {
   requestAnimationFrame(animate);
+  frame(true);
+}
+// One game step. draw=false runs the simulation without rendering (used to
+// keep a co-op host's world going while its tab is hidden — see below).
+function frame(draw) {
   const dt = Math.min(clock.getDelta(), 0.05);
-  if (G.paused) { renderer.render(scene, camera); return; }
+  if (G.paused) { if (draw) renderer.render(scene, camera); return; }
   updateAim();
   if (G.state === 'playing' || G.state === 'intermission') {
     if (simHost()) {
+      if (tOn()) {
+        TERRAIN.update(dt);
+        if (TERRAIN.state === 'rise') G.shake = Math.max(G.shake, 0.3);
+        TERRAIN.updateFlow(alivePlayers().map((q) => q.group.position), dt);
+      }
+      if (fOn()) FLASH.update(dt, G.state === 'playing', alivePlayers().map((q) => q.group.position));
       for (const p of players) {
         if (!p) continue;
         const inp = (p === player)
-          ? { keys, ax: 0, az: 0, fire: !!(keys['Space'] || G.mouseFireHeld), wsel: -1 }
+          ? { keys, ax: 0, az: 0, fire: !!G.mouseFireHeld, wsel: -1 }
           : { keys: (p.net && p.net.keys) || {}, ax: (p.net && p.net.ax) || 0, az: (p.net && p.net.az !== undefined) ? p.net.az : -1, fire: !!(p.net && p.net.fire), wsel: (p.net && p.net.wsel !== undefined) ? p.net.wsel : -1 };
         updatePlayerOne(p, inp, dt);
       }
       updateZombies(dt);
+      updateCracks(dt);
       updateBullets(dt);
       updateMines(dt);
       updateSpits(dt);
@@ -4151,7 +4553,10 @@ function animate() {
         updateEmbers(dt);
       } catch (e) {}
     } else {
+      if (tOn()) { TERRAIN.update(dt); if (TERRAIN.state === 'rise') G.shake = Math.max(G.shake, 0.3); }
+      if (fOn()) FLASH.update(dt, G.state === 'playing');
       updateGuestVisuals(dt);
+      updateCracks(dt);
       updateBursts(dt);
       try {
         updateTorches();
@@ -4194,8 +4599,31 @@ function animate() {
     } catch (e) {}
   }
   updateCamera(dt);
-  renderer.render(scene, camera);
+  if (draw) renderer.render(scene, camera);
 }
+
+// Co-op host in a hidden tab: browsers stop requestAnimationFrame there, which
+// would freeze the whole match for every guest. A tiny worker ticks at 20 Hz
+// (worker timers aren't throttled like the page's), and each tick runs a game
+// step without drawing. If workers are unavailable, guests get told instead.
+(function hostKeepAlive() {
+  let worker = null;
+  try {
+    const src = 'setInterval(function(){postMessage(0)},50);';
+    worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    worker.onmessage = () => {
+      try {
+        if (document.hidden && isNet() && isHost() && (G.state === 'playing' || G.state === 'intermission')) frame(false);
+      } catch (e) {}
+    };
+  } catch (e) { worker = null; }
+  document.addEventListener('visibilitychange', () => {
+    try {
+      if (!isNet() || !isHost()) return;
+      if (!worker) netEv({ kind: 'hostbg', hidden: document.hidden });
+    } catch (e) {}
+  });
+})();
 
 // ============ INTROSPECTION + SCREENSHOT HOOK (?shot=name) ============
 // window.__game exposes live state for automation; ?shot=<name> stages a
@@ -4206,6 +4634,8 @@ window.__game = {
   get players() { return players; },
   get zombies() { return zombies; },
   get player() { return player; },
+  get terrain() { return TERRAIN; },
+  get flash() { return FLASH; },
   fn: {
     startGame: window.startGame, startRound, openPause, toggleShop, showRoom: window.showRoom,
     killPlayer, hurtPlayer, fireWeapon, nearestPlayer, switchWeapon,
@@ -4224,7 +4654,7 @@ function shotSetup() {
         window.setMode('multi');
         window.netCreate();
       } else if (name === 'play') {
-        window.startGame('graveyard');
+        window.startGame('shift');
         G.money = 800; G.kills = 60; G.score = 7050;
         syncUnlocks();
         WEAPONS[1].unlocked = true; WEAPONS[1].ammo = WEAPONS[1].maxAmmo;
@@ -4237,7 +4667,7 @@ function shotSetup() {
           spawnCoins(new THREE.Vector3((Math.random() - 0.5) * 20, 0, 5 + Math.random() * 10), 20);
         }
       } else if (name === 'shop') {
-        window.startGame('city');
+        window.startGame('flash');
         G.money = 3500; G.kills = 260;
         syncUnlocks();
         [1, 2, 5].forEach((i) => { WEAPONS[i].unlocked = true; WEAPONS[i].ammo = WEAPONS[i].maxAmmo; });
@@ -4247,7 +4677,7 @@ function shotSetup() {
         startRound(4);
         toggleShop();
       } else if (name === 'boss') {
-        window.startGame('city');
+        window.startGame('flash');
         G.money = 2000; G.kills = 400; G.score = 30100;
         syncUnlocks();
         WEAPONS[5].unlocked = true; WEAPONS[5].ammo = WEAPONS[5].maxAmmo;
@@ -4256,12 +4686,12 @@ function shotSetup() {
         startRound(10);
         player.maxHp = 99999; player.hp = 99999; updateHUD(); // staged godmode
       } else if (name === 'over') {
-        window.startGame('graveyard');
+        window.startGame('shift');
         G.round = 8; G.kills = 150; G.score = 9000;
         updateHUD();
         hurtPlayer(99999, null, player);
       } else if (name === 'pause') {
-        window.startGame('graveyard');
+        window.startGame('shift');
         G.money = 500; G.kills = 40;
         syncUnlocks();
         startRound(3);
@@ -4293,7 +4723,7 @@ function shotSetup() {
 
 // boot: menu backdrop
 try {
-  buildMap('graveyard');
+  buildMap('shift');
 } catch (err) {
   var ls = document.getElementById('load-status');
   if (ls) { ls.style.display = 'block'; ls.textContent = '⚠ Could not start 3D graphics (WebGL unavailable?): ' + err.message; }
