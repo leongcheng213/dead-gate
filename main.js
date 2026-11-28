@@ -22,7 +22,7 @@ const ARENA_HALF = 28;
 const PCOLORS = [0x2266cc, 0xcc7722, 0x8833cc, 0x22cccc];
 // Bump on every gameplay-affecting change so co-op partners can confirm
 // matching builds (shown under the menu tabs + lobby status).
-const BUILD = 'vox-1';
+const BUILD = 'cam-1';
 const NET = {
   ws: null, id: -1, slot: 0, host: false, room: null, name: 'Hunter',
   peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'shift', diffPick: 0,
@@ -4880,7 +4880,12 @@ function updateCamera(dt) {
   // crosshair never swims while you turn.
   camFocus.lerp(new THREE.Vector3(p.x, fy, p.z), 1 - Math.pow(0.001, dt));
   const fx = Math.sin(aimYaw), fz = -Math.cos(aimYaw);
-  camera.position.set(camFocus.x - fx * 13, camFocus.y + 21, camFocus.z - fz * 13);
+  // A wall between the camera and you (the red rim, or a tall terrain wall):
+  // swing the camera up toward top-down until you're in sight again, then
+  // ease back down once it's clear.
+  camTilt += (camTiltFor(camFocus, fx, fz) - camTilt) * (1 - Math.pow(camTiltFor.last > camTilt ? 0.0005 : 0.08, dt));
+  const back = CAM_R * Math.cos(camTilt), up = CAM_R * Math.sin(camTilt);
+  camera.position.set(camFocus.x - fx * back, camFocus.y + up, camFocus.z - fz * back);
   if (G.shake > 0) {
     G.shake = Math.max(0, G.shake - dt * 2);
     camera.position.x += (Math.random() - 0.5) * G.shake;
@@ -4891,6 +4896,25 @@ function updateCamera(dt) {
 }
 
 const camFocus = new THREE.Vector3();
+const CAM_TILT0 = Math.atan2(21, 13), CAM_R = Math.hypot(21, 13), CAM_TILT_MAX = 1.48;
+let camTilt = CAM_TILT0;
+// how tall the scenery is at (x,z): the rim wall outside the arena, or terrain
+function camOccluderH(x, z) {
+  if (Math.abs(x) > ARENA_HALF || Math.abs(z) > ARENA_HALF) return (window.DGVoxel && window.DGVoxel.RIM_TOP) || 9;
+  return tOn() ? TERRAIN.heightAt(x, z) : 0;
+}
+// the lowest camera angle that sees over everything behind you
+function camTiltFor(f, fx, fz) {
+  const eye = f.y + 1.3;
+  let need = CAM_TILT0;
+  for (let d = 0.5; d <= 13; d += 0.5) {
+    const h = camOccluderH(f.x - fx * d, f.z - fz * d) + 0.5;
+    if (h > eye) need = Math.max(need, Math.atan2(h - eye, d));
+  }
+  need = Math.min(CAM_TILT_MAX, need);
+  camTiltFor.last = need;
+  return need;
+}
 let lastDrawAt = 0;
 function animate() {
   requestAnimationFrame(animate);
@@ -5020,6 +5044,7 @@ window.__game = {
   get terrain() { return TERRAIN; },
   get flash() { return FLASH; },
   get fxBullets() { return fxBullets.length; },
+  cam: { get tilt() { return camTilt; }, get yaw() { return aimYaw; }, set yaw(v) { aimYaw = v; } },
   fn: {
     startGame: window.startGame, startRound, openPause, toggleShop, showRoom: window.showRoom,
     killPlayer, hurtPlayer, fireWeapon, nearestPlayer, switchWeapon,
