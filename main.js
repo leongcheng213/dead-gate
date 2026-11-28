@@ -944,11 +944,7 @@ function updateGuestVisuals(dt) {
         const pos = p.group.position;
         if (p.alive || p.ghost) {
           let base = p._baseY !== undefined ? p._baseY : pos.y - (p.jumpH || 0);
-          let mx = 0, mz = 0;
-          if (keys.KeyW || keys.ArrowUp) mz -= 1;
-          if (keys.KeyS || keys.ArrowDown) mz += 1;
-          if (keys.KeyA || keys.ArrowLeft) mx -= 1;
-          if (keys.KeyD || keys.ArrowRight) mx += 1;
+          const [mx, mz] = moveDir(keys, p.aim.x, p.aim.z);
           const len = Math.hypot(mx, mz);
           const climbing = false;   // steps need a jump now (no slow auto-climb)
           const bx = pos.x, bz = pos.z;
@@ -1613,7 +1609,7 @@ function addGlowPool(x, z, size, color, opacity) {
 const RED_WALL = 0x7a2630;
 function buildRimWall() {
   const V = window.DGVoxel;
-  const C = 0.5, H = V ? V.WALL_TOP : 9, T = 2;           // 0.5 cells, 2 cells thick
+  const C = 0.5, H = 9, T = 2;                           // 0.5 cells, 2 cells thick
   const n = Math.round(ARENA_HALF * 2 / C);
   const cells = [];
   for (let gz = -T; gz < n + T; gz++) for (let gx = -T; gx < n + T; gx++) {
@@ -1621,8 +1617,7 @@ function buildRimWall() {
     cells.push([-ARENA_HALF + (gx + 0.5) * C, -ARENA_HALF + (gz + 0.5) * C]);
   }
   const geo = V ? V.tallGeo(C, H) : new THREE.BoxGeometry(C, H, C);
-  let mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: V ? V.texture() : null, roughness: 0.95 });
-  if (V) mat = V.applyCut(mat);
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: V ? V.texture() : null, roughness: 0.95 });
   const mesh = new THREE.InstancedMesh(geo, mat, cells.length);
   const m4 = new THREE.Matrix4(), col = new THREE.Color();
   cells.forEach((c, k) => {
@@ -1728,6 +1723,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Escape' && G.state === 'showroom') { window.restartToMenu(); return; }
   if (e.code === 'Backquote' && (G.state === 'playing' || G.state === 'intermission')) { toggleShop(); return; }
   if (e.code === 'Escape' && (G.state === 'playing' || G.state === 'intermission')) {
+    if (performance.now() - lockLostAt < 400) return;
     if (G.shopOpen) window.closeShop();
     else if (isNet()) window.toggleEscMenu(); // co-op menu: never pauses, offers Leave Room
     else if (G.paused) window.resumeGame();
@@ -1755,7 +1751,37 @@ window.addEventListener('mousemove', (e) => {
   mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
   mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
   mouseScreen.x = e.clientX; mouseScreen.y = e.clientY;
+  // Mouse left/right turns your hunter; the camera turns with you, so you
+  // always face up the screen and the map rotates around you.
+  if (wantLock() && (document.pointerLockElement === canvas || NO_LOCK)) aimYaw += (e.movementX || 0) * MOUSE_SENS;
 });
+// ---- turning view: the pointer is captured while you play (click to grab it)
+let aimYaw = 0;                       // heading: 0 = world north (-z)
+const MOUSE_SENS = 0.0032;            // radians per mouse pixel
+let NO_LOCK = false;                  // browser refused pointer lock: turn with the free cursor
+let lockLostAt = 0, selfUnlock = false;
+function wantLock() {
+  if (G.state !== 'playing' && G.state !== 'intermission') return false;
+  if (G.paused || G.shopOpen) return false;
+  const em = document.getElementById('esc-menu');
+  return !(em && em.style.display === 'flex');
+}
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === canvas) return;
+  lockLostAt = performance.now();
+  if (selfUnlock) { selfUnlock = false; return; }
+  // the player pressed ESC to free the mouse: open the menu, as ESC always did
+  if (wantLock()) { if (isNet()) window.toggleEscMenu(); else openPause(); }
+});
+document.addEventListener('pointerlockerror', () => { NO_LOCK = true; });
+function releaseLock() {
+  if (document.pointerLockElement === canvas) { selfUnlock = true; document.exitPointerLock(); }
+}
+function grabLock() {
+  if (NO_LOCK || document.pointerLockElement === canvas || !canvas.requestPointerLock) return false;
+  try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => { NO_LOCK = true; }); } catch (e) { NO_LOCK = true; }
+  return true;
+}
 window.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
   ac();
@@ -1763,6 +1789,8 @@ window.addEventListener('mousedown', (e) => {
   try {
     if (e.target && e.target.closest && (e.target.closest('#weapons') || e.target.closest('.overlay'))) return;
   } catch (err) {}
+  // first click grabs the mouse for turning (it doesn't fire)
+  if (wantLock() && grabLock()) return;
   G.mouseFireHeld = true;
 });
 window.addEventListener('mouseup', (e) => { if (e.button === 0) G.mouseFireHeld = false; });
@@ -1917,8 +1945,7 @@ function buildMap(mapKey) {
     worldGroup.add(ground);
   }
 
-  // walls: the arena rim is a ring of the same red voxel walls the Shifting
-  // Grounds raise inside (9 units tall, see-through when you're behind them)
+  // walls: the arena rim is a ring of red voxel walls, 9 units tall
   buildRimWall();
   if (!cfg.terrain && !cfg.flash) scatterRubble();
 
@@ -3131,6 +3158,7 @@ window.startGame = function (mapKey, fromNet) {
   G.mapKey = MAPS[mapKey] ? mapKey : 'shift';
   G.diff = isNet() ? (NET.diffPick || 0) : (window.__diffSolo || 0);
   NET.mapPick = G.mapKey;
+  aimYaw = 0;   // every run starts facing north
   NET.snapTimer = 0; NET.inTimer = 0; NET.pendingWsel = -1; NET.seq = 0;
   NET.inSq = 0; NET.pred = []; NET.lastSig = ''; NET.clockOff = undefined; NET.shots = []; NET.fx = [];
   try {
@@ -3528,22 +3556,18 @@ const raycaster = new THREE.Raycaster();
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
 function updateAim() {
-  raycaster.setFromCamera(mouseNDC, camera);
-  // aim on the plane you stand on, so raised ground doesn't skew the angle
-  groundPlane.constant = (tOn() && player) ? -player.group.position.y : 0;
-  const pt = new THREE.Vector3();
-  if (raycaster.ray.intersectPlane(groundPlane, pt)) {
-    aimPoint.copy(pt);
-    if (player) {
-      const d = pt.clone().sub(player.group.position); d.y = 0;
-      if (d.lengthSq() > 0.04) {
-        d.normalize();
-        player.aim.copy(d);
-        player.group.rotation.y = Math.atan2(d.x, d.z);
-      }
-    }
+  if (!wantLock()) releaseLock();          // menus, shop, game over: give the cursor back
+  if (player && (G.state === 'playing' || G.state === 'intermission')) {
+    player.aim.set(Math.sin(aimYaw), 0, -Math.cos(aimYaw));
+    if (!player.ghost) player.group.rotation.y = Math.atan2(player.aim.x, player.aim.z);
+    // crosshair: a point straight ahead of the hunter (always up the screen)
+    const pp = player.group.position;
+    aimPoint.set(pp.x + player.aim.x * 7, pp.y + 1.2, pp.z + player.aim.z * 7);
+    const sp = aimPoint.clone().project(camera);
+    mouseScreen.x = (sp.x + 1) / 2 * window.innerWidth;
+    mouseScreen.y = (1 - sp.y) / 2 * window.innerHeight;
   }
-  // crosshair follows mouse (+ grenade charge ring while winding up)
+  // (+ grenade charge ring while winding up)
   crosshair.style.left = mouseScreen.x + 'px';
   crosshair.style.top = mouseScreen.y + 'px';
   try {
@@ -3573,16 +3597,25 @@ function playerInput(p) {
   const n = p.net || {};
   return { keys: n.keys || {}, ax: n.ax || 0, az: n.az === undefined ? -1 : n.az, fire: !!n.fire, wsel: (n.wsel === undefined ? -1 : n.wsel) };
 }
+// W/S walk along your facing, A/D strafe -- the camera turns with you, so
+// W is always "up the screen". Returns the world-space move direction.
+function moveDir(K, fx, fz) {
+  let f = 0, r = 0;
+  if (K.KeyW || K.ArrowUp) f += 1;
+  if (K.KeyS || K.ArrowDown) f -= 1;
+  if (K.KeyD || K.ArrowRight) r += 1;
+  if (K.KeyA || K.ArrowLeft) r -= 1;
+  const l = Math.hypot(fx, fz) || 1; fx /= l; fz /= l;
+  // right of facing (fx, fz) on screen is (-fz, fx)
+  return [fx * f - fz * r, fz * f + fx * r];
+}
 function updatePlayerOne(p, inp, dt) {
   if (!p || (!p.alive && !p.ghost)) return;
   const ghost = !!p.ghost;
   if (p !== player && !ghost) p.aim.set(inp.ax || 0, 0, inp.az === undefined ? -1 : inp.az);
-  let mx = 0, mz = 0;
   const K = inp.keys || {};
-  if (K.KeyW || K.ArrowUp) mz -= 1;
-  if (K.KeyS || K.ArrowDown) mz += 1;
-  if (K.KeyA || K.ArrowLeft) mx -= 1;
-  if (K.KeyD || K.ArrowRight) mx += 1;
+  const fx = p === player ? p.aim.x : (inp.ax || 0), fz = p === player ? p.aim.z : (inp.az === undefined ? -1 : inp.az);
+  let [mx, mz] = moveDir(K, fx, fz);
   const len = Math.hypot(mx, mz);
   const pos = p.group.position;
   // jump: everything below works on the feet-on-ground height; the hop is
@@ -4636,18 +4669,22 @@ function updateCamera(dt) {
   const p = focus.group.position;
   try { fillLight.position.set(p.x, 7, p.z + 2); } catch (e) {}
   const fy = tOn() ? p.y : 0;
-  try { window.DGVoxel.cut.value.set(p.x, fy, p.z); } catch (e) {}
-  const desired = new THREE.Vector3(p.x, fy, p.z).add(new THREE.Vector3(0, 21, 13));
+  // The view turns with your heading (you always face up the screen). The
+  // follow point is smoothed; the rotation is applied directly so the
+  // crosshair never swims while you turn.
+  camFocus.lerp(new THREE.Vector3(p.x, fy, p.z), 1 - Math.pow(0.001, dt));
+  const fx = Math.sin(aimYaw), fz = -Math.cos(aimYaw);
+  camera.position.set(camFocus.x - fx * 13, camFocus.y + 21, camFocus.z - fz * 13);
   if (G.shake > 0) {
     G.shake = Math.max(0, G.shake - dt * 2);
-    desired.x += (Math.random() - 0.5) * G.shake;
-    desired.z += (Math.random() - 0.5) * G.shake;
+    camera.position.x += (Math.random() - 0.5) * G.shake;
+    camera.position.z += (Math.random() - 0.5) * G.shake;
   }
-  camera.position.lerp(desired, 1 - Math.pow(0.001, dt));
-  look = new THREE.Vector3(p.x, fy, p.z - 2);
+  look = new THREE.Vector3(camFocus.x + fx * 2, camFocus.y, camFocus.z + fz * 2);
   camera.lookAt(look);
 }
 
+const camFocus = new THREE.Vector3();
 let lastDrawAt = 0;
 function animate() {
   requestAnimationFrame(animate);

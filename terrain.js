@@ -43,34 +43,10 @@ function tallVoxelGeo(w, h) {
   uv.needsUpdate = true;
   return geo;
 }
-// Cutaway: tall walls between the camera and your hunter turn see-through
-// (anything above chest height in a wedge on the camera side is skipped).
-const cutU = { value: new THREE.Vector3(0, -999, 0) };
-function applyCut(mat) {
-  const NL = String.fromCharCode(10);
-  const VS = ['#include <project_vertex>',
-    '  vec4 cw = vec4(transformed, 1.0);',
-    '#ifdef USE_INSTANCING',
-    '  cw = instanceMatrix * cw;',
-    '#endif',
-    '  vCutW = (modelMatrix * cw).xyz;'].join(NL);
-  const FS = ['#include <clipping_planes_fragment>',
-    '  { float dy = vCutW.y - uCut.y; float dz = vCutW.z - uCut.z;',
-    '    if (dy > 0.9 && dz > -0.6 && dz < dy * 0.62 + 0.9 && abs(vCutW.x - uCut.x) < 2.8 + max(dz, 0.0) * 0.25) discard; }'].join(NL);
-  mat.onBeforeCompile = function (sh) {
-    sh.uniforms.uCut = cutU;
-    sh.vertexShader = 'varying vec3 vCutW;' + NL + sh.vertexShader.replace('#include <project_vertex>', VS);
-    sh.fragmentShader = 'uniform vec3 uCut;' + NL + 'varying vec3 vCutW;' + NL + sh.fragmentShader.replace('#include <clipping_planes_fragment>', FS);
-  };
-  mat.customProgramCacheKey = function () { return 'dgcut'; };
-  return mat;
-}
 window.DGVoxel = {
   texture() { return voxTexShared || (voxTexShared = makeVoxelTexture(true)); },
   tallGeo: tallVoxelGeo,
-  applyCut,
-  cut: cutU,
-  WALL_TOP: 9,
+  RIM_TOP: 9,
 };
 
 window.DGTerrain = function (opts) {
@@ -84,7 +60,7 @@ window.DGTerrain = function (opts) {
   // Walls stand 9 units tall (3x a normal 3-level stack) so nobody mistakes
   // them for something climbable. Levels 0..2 are 1 unit each; the last
   // level (2 -> 3) stretches up to the wall top.
-  const WALL_TOP = 9;
+  const WALL_TOP = 4.5;   // interior walls (the arena rim stays 9)
   function topOf(c) { return (c <= 2 ? c : c <= 3 ? 2 + (c - 2) * (WALL_TOP - 2) : WALL_TOP + (c - 3)) * STEP; }
   const LAYERS = 4;                        // max voxels drawn per column
   const EXT_H = 9;                         // wall extension box under the top voxels
@@ -365,14 +341,14 @@ window.DGTerrain = function (opts) {
     pendingClefts = null;
     lava.fill(0); lavaNext.fill(0); locked.fill(0);
     const geo = new THREE.BoxGeometry(CELL, STEP, CELL);
-    const mat = applyCut(new THREE.MeshStandardMaterial({ color: 0xffffff, map: voxelTexture(), roughness: 0.95 }));
+    const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: voxelTexture(), roughness: 0.95 });
     const mesh = new THREE.InstancedMesh(geo, mat, NC * LAYERS);
     mesh.castShadow = true; mesh.receiveShadow = true;
     mesh.frustumCulled = false;
     T.mesh = mesh;
     group.add(mesh);
     ext = new THREE.InstancedMesh(tallVoxelGeo(CELL, EXT_H),
-      applyCut(new THREE.MeshStandardMaterial({ color: 0xffffff, map: window.DGVoxel.texture(), roughness: 0.95 })), NC);
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: window.DGVoxel.texture(), roughness: 0.95 }), NC);
     ext.castShadow = true; ext.receiveShadow = true; ext.frustumCulled = false;
     group.add(ext);
     const pit = new THREE.Mesh(new THREE.PlaneGeometry(HALF * 2 + 8, HALF * 2 + 8),
