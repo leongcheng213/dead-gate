@@ -22,7 +22,7 @@ const ARENA_HALF = 28;
 const PCOLORS = [0x2266cc, 0xcc7722, 0x8833cc, 0x22cccc];
 // Bump on every gameplay-affecting change so co-op partners can confirm
 // matching builds (shown under the menu tabs + lobby status).
-const BUILD = 'p2p-1';
+const BUILD = 'vox-1';
 const NET = {
   ws: null, id: -1, slot: 0, host: false, room: null, name: 'Hunter',
   peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'shift', diffPick: 0,
@@ -1107,7 +1107,7 @@ function updateGuestVisuals(dt) {
           clampToArena(pos, p.radius);
           if (tOn()) {
             const air = base + (p.jumpH || 0);
-            pos.y = air; TERRAIN.resolve(pos, p.radius, PLAYER_CLIMB);
+            pos.y = air; TERRAIN.resolve(pos, p.radius, climbOf(p));
             base = hopOnto(p, base, air, pos.x, pos.z);
             base = fallOff(p, base, pos.x, pos.z);
             base = settleY(base, pos.x, pos.z, dt, true);
@@ -1128,7 +1128,7 @@ function updateGuestVisuals(dt) {
             const c = 1 - Math.pow(0.02, dt);
             const ax = (p._cx || 0) * c, az = (p._cz || 0) * c;
             pos.x += ax; pos.z += az; p._cx -= ax; p._cz -= az;
-            if (tOn()) { pos.y = base + (p.jumpH || 0); TERRAIN.resolve(pos, p.radius, PLAYER_CLIMB); }
+            if (tOn()) { pos.y = base + (p.jumpH || 0); TERRAIN.resolve(pos, p.radius, climbOf(p)); }
           }
           p._baseY = base;
           pos.y = base + (p.jumpH || 0);
@@ -1509,13 +1509,14 @@ function announceFlash(plan, n, count) {
 // zombie's swipe, but never lets you up a cliff you couldn't step up.
 const JUMP_V = 7.6, JUMP_G = 24;
 function groundY(x, z) { return tOn() ? TERRAIN.heightAt(x, z) : 0; }
-// Hunters never walk up a step: anything higher than this above your feet is
-// a wall until you jump high enough to land on it.
-const PLAYER_CLIMB = 0.08;
+// Steps are voxels (0.5 tall): you walk up one voxel, a two-voxel ledge
+// needs a jump (the hop tops out ~1.2), and three voxels or more stop you.
+const STEP_UP = 0.55;
+function climbOf(p) { return Math.max(0.08, STEP_UP - (p.jumpH || 0)); }
 // Mid-jump over a higher ledge: land on it (the hop carries on from there).
 function hopOnto(p, base, air, x, z) {
   if (!(p.jumpH > 0)) return base;
-  const g = TERRAIN.heightAt(x, z, air);
+  const g = TERRAIN.heightAt(x, z, air, climbOf(p));
   if (g > base + 0.01) { p.jumpH = Math.max(0.001, air - g); return g; }
   return base;
 }
@@ -1524,7 +1525,7 @@ function hopOnto(p, base, air, x, z) {
 // further before landing, walk off and you drop instead of sliding down.
 function fallOff(p, base, x, z) {
   if (TERRAIN.state === 'rise') return base;
-  const g = TERRAIN.heightAt(x, z, base);
+  const g = TERRAIN.heightAt(x, z, base, STEP_UP);
   if (g < base - 0.05) {
     if (!(p.jumpH > 0)) { p.jumpH = 0; p.jumpV = 0; }
     p.jumpH += base - g;
@@ -1535,7 +1536,7 @@ function fallOff(p, base, x, z) {
 // Feet follow the terrain: climb a step over a beat, drop fast, ride rising columns.
 // hunter=true: only what's at or below your feet counts (no auto step-up).
 function settleY(gy, x, z, dt, hunter) {
-  const target = hunter ? TERRAIN.heightAt(x, z, gy) : groundY(x, z);
+  const target = hunter ? TERRAIN.heightAt(x, z, gy, STEP_UP) : groundY(x, z);
   if (TERRAIN.state === 'rise' || target - gy > 1.6) return target;
   if (target > gy) return Math.min(target, gy + 7 * dt);
   // off a ledge: a quick fall (no snapping), so a cliff drop reads as a drop
@@ -3838,7 +3839,7 @@ function updatePlayerOne(p, inp, dt) {
   if (tOn()) {
     // collide at the height you're really at (mid-jump you clear low steps)
     const base = pos.y, air = base + (p.jumpH || 0);
-    pos.y = air; resolveObstacles(pos, p.radius, PLAYER_CLIMB);
+    pos.y = air; resolveObstacles(pos, p.radius, climbOf(p));
     pos.y = settleY(fallOff(p, hopOnto(p, base, air, pos.x, pos.z), pos.x, pos.z), pos.x, pos.z, dt, true);
   } else resolveObstacles(pos, p.radius);
   // Space: hop (press again only after landing)

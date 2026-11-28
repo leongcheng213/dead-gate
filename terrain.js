@@ -69,7 +69,8 @@ window.DGTerrain = function (opts) {
 
   const cur = new Float32Array(NC);        // physical height (levels; float while moving)
   const from = new Float32Array(NC);
-  const tgt = new Uint8Array(NC);          // height after the current shift
+  const tgt = new Uint8Array(NC);          // height after the current shift (whole levels)
+  const fine = new Float32Array(NC);       // ...and the real shape: some ledges are cut into half-step stairs
   const lava = new Uint8Array(NC);         // live lava
   const lavaNext = new Uint8Array(NC);     // lava after the current shift
   const locked = new Uint8Array(NC);       // cells a shift may not touch (open clefts)
@@ -154,8 +155,8 @@ window.DGTerrain = function (opts) {
 
   // Feet height: the highest walkable pixel under a small foot pad, so a body
   // doesn't sink into a one-pixel notch at the edge of a ledge.
-  T.heightAt = function (x, z, y) {
-    if (y !== undefined) return feetAt(x, z, y);
+  T.heightAt = function (x, z, y, tol) {
+    if (y !== undefined) return feetAt(x, z, y, tol);
     const i = cellOf(x, z), base = cur[i];
     if (base > 2.5) return topOf(base);
     let h = base;
@@ -170,13 +171,14 @@ window.DGTerrain = function (opts) {
 
   // Hunters: the highest top under the foot pad that is not above your feet
   // (no automatic step-up), plus anything that is carrying you up.
-  function feetAt(x, z, y) {
+  function feetAt(x, z, y, tol) {
+    if (tol === undefined) tol = 0.08;
     const r = 0.3;
     const gx0 = gOf(x - r), gx1 = gOf(x + r), gz0 = gOf(z - r), gz1 = gOf(z + r);
     let best = -1, low = -1;
     for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) {
       const j = idx(gx, gz), t = topOf(cur[j]);
-      if (t > best && (t <= y + 0.08 || ridable(j, y))) best = t;
+      if (t > best && (t <= y + tol || ridable(j, y))) best = t;
       if (cur[j] <= 2.5 && t > low) low = t;
     }
     if (best >= 0) return best;
@@ -987,15 +989,41 @@ window.DGTerrain = function (opts) {
     const pool = T.layoutNames.filter((n) => n !== T.lastLayout);
     return pool[rnd(pool.length)];
   }
+  // One level is two voxels tall. Along some ledges the edge pixel drops half a
+  // level (one voxel), making a little stair you can walk up; the rest stay
+  // two-voxel ledges you have to jump. Same on every PC (no randomness).
+  function hash2(x, z) { let n = (x * 374761393 + z * 668265263) | 0; n = (n ^ (n >>> 13)) * 1274126177 | 0; return ((n ^ (n >>> 16)) >>> 0) / 4294967296; }
+  function stairNoise(gx, gz) {
+    const S = 5, x = gx / S, z = gz / S, x0 = Math.floor(x), z0 = Math.floor(z), fx = x - x0, fz = z - z0;
+    const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+    const a = hash2(x0, z0), b = hash2(x0 + 1, z0), c = hash2(x0, z0 + 1), d = hash2(x0 + 1, z0 + 1);
+    return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sz;
+  }
+  function computeFine() {
+    for (let i = 0; i < NC; i++) {
+      const L = tgt[i];
+      fine[i] = L;
+      if (L < 1 || L >= WALL) continue;
+      const gx = i % N, gz = (i / N) | 0;
+      if (gx === 0 || gz === 0 || gx === N - 1 || gz === N - 1) continue;
+      let lower = false, cliff = false;
+      for (const j of [i - 1, i + 1, i - N, i + N]) {
+        const v = tgt[j];
+        if (v === L - 1) lower = true;
+        else if (v < L - 1) cliff = true;
+      }
+      if (lower && !cliff && stairNoise(gx, gz) > 0.5) fine[i] = L - 0.5;
+    }
+  }
   function finish(h, lv, con, trap) {
     for (let i = 0; i < NC; i++) if (h[i] >= WALL) lv[i] = 0;
-    tgt.set(h); lavaNext.set(lv);
+    tgt.set(h); lavaNext.set(lv); computeFine();
     reachNext = con.reach; escNext = con.esc;
     // a "trap" pixel only counts if you really can't climb out of it
     for (let i = 0; i < NC; i++) trapZone[i] = trap[i] && con.reach[i] && !con.esc[i] ? 1 : 0;
     // cells the coming shift changes: only these pulse while warning
     const list = [];
-    for (let i = 0; i < NC; i++) if (tgt[i] !== Math.round(cur[i]) || lavaNext[i] !== lava[i]) list.push(i);
+    for (let i = 0; i < NC; i++) if (fine[i] !== cur[i] || lavaNext[i] !== lava[i]) list.push(i);
     warnList = Int32Array.from(list);
   }
 
@@ -1038,7 +1066,7 @@ window.DGTerrain = function (opts) {
   };
 
   function settled() {
-    for (let i = 0; i < NC; i++) cur[i] = tgt[i];
+    for (let i = 0; i < NC; i++) cur[i] = fine[i];
     lava.set(lavaNext);
     rebuildLavaList();
     T.state = 'idle';
@@ -1072,12 +1100,12 @@ window.DGTerrain = function (opts) {
     const h = new Uint8Array(NC), lv = new Uint8Array(NC);
     unpack(d.h, 2, h); unpack(d.lv, 1, lv);
     if (T.state !== 'idle') settled();         // finish anything half-played
-    tgt.set(h); lavaNext.set(lv);
+    tgt.set(h); lavaNext.set(lv); computeFine();
     // a shift brings its own new clefts; an instant load copies the ones already open
     pendingClefts = d.cl || (now && d.open && d.open.length ? d.open.slice() : null);
     if (d.name) { T.layoutName = d.name; T.lastLayout = d.name; }
     const list = [];
-    for (let i = 0; i < NC; i++) if (tgt[i] !== Math.round(cur[i]) || lavaNext[i] !== lava[i]) list.push(i);
+    for (let i = 0; i < NC; i++) if (fine[i] !== cur[i] || lavaNext[i] !== lava[i]) list.push(i);
     warnList = Int32Array.from(list);
     if (now) settled();
     else T.beginShift(kind);
@@ -1127,7 +1155,7 @@ window.DGTerrain = function (opts) {
       const e = easeOutBack(ph);
       for (let k = 0; k < warnList.length; k++) {
         const i = warnList[k];
-        cur[i] = Math.max(0, from[i] + (tgt[i] - from[i]) * e);
+        cur[i] = Math.max(0, from[i] + (fine[i] - from[i]) * e);
       }
       writeMatrices();
       if (ph >= 1) {
