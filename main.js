@@ -957,6 +957,7 @@ function updateGuestVisuals(dt) {
             const air = base + (p.jumpH || 0);
             pos.y = air; TERRAIN.resolve(pos, p.radius, PLAYER_CLIMB);
             base = hopOnto(p, base, air, pos.x, pos.z);
+            base = fallOff(p, base, pos.x, pos.z);
             base = settleY(base, pos.x, pos.z, dt, true);
           } else base = 0;
           NET.pred = NET.pred || [];
@@ -1366,6 +1367,19 @@ function hopOnto(p, base, air, x, z) {
   if (g > base + 0.01) { p.jumpH = Math.max(0.001, air - g); return g; }
   return base;
 }
+// Off a ledge (walked or jumped): you're airborne from your real height, so
+// gravity carries you down in one arc -- jump off high ground and you sail
+// further before landing, walk off and you drop instead of sliding down.
+function fallOff(p, base, x, z) {
+  if (TERRAIN.state === 'rise') return base;
+  const g = TERRAIN.heightAt(x, z, base);
+  if (g < base - 0.05) {
+    if (!(p.jumpH > 0)) { p.jumpH = 0; p.jumpV = 0; }
+    p.jumpH += base - g;
+    return g;
+  }
+  return base;
+}
 // Feet follow the terrain: climb a step over a beat, drop fast, ride rising columns.
 // hunter=true: only what's at or below your feet counts (no auto step-up).
 function settleY(gy, x, z, dt, hunter) {
@@ -1717,6 +1731,7 @@ let aimPoint = new THREE.Vector3(0, 0, -5);
 const keys = {};
 let mouseNDC = { x: 0, y: 0 };
 let mouseScreen = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+const mouseScreenRaw = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
 
 // ============ INPUT ============
 window.addEventListener('keydown', (e) => {
@@ -1751,10 +1766,22 @@ window.addEventListener('mousemove', (e) => {
   mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
   mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
   mouseScreen.x = e.clientX; mouseScreen.y = e.clientY;
+  mouseScreenRaw.x = e.clientX; mouseScreenRaw.y = e.clientY;
   // Mouse left/right turns your hunter; the camera turns with you, so you
   // always face up the screen and the map rotates around you.
   if (wantLock() && (document.pointerLockElement === canvas || NO_LOCK)) aimYaw += (e.movementX || 0) * MOUSE_SENS;
+  mouseIn = true;
 });
+document.addEventListener('mouseleave', () => { mouseIn = false; });
+let mouseIn = false;
+// Without pointer capture the (hidden) cursor can hit the screen edge: holding
+// it at the edge keeps you turning that way.
+function edgeTurn(dt) {
+  if (!NO_LOCK || !mouseIn || !wantLock() || document.pointerLockElement === canvas) return;
+  const W = window.innerWidth, m = W * 0.06;
+  if (mouseScreenRaw.x < m) aimYaw -= 2.6 * dt * (1 - mouseScreenRaw.x / m);
+  else if (mouseScreenRaw.x > W - m) aimYaw += 2.6 * dt * (1 - (W - mouseScreenRaw.x) / m);
+}
 // ---- turning view: the pointer is captured while you play (click to grab it)
 let aimYaw = 0;                       // heading: 0 = world north (-z)
 const MOUSE_SENS = 0.0032;            // radians per mouse pixel
@@ -3555,8 +3582,16 @@ const clock = new THREE.Clock();
 const raycaster = new THREE.Raycaster();
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
-function updateAim() {
-  if (!wantLock()) releaseLock();          // menus, shop, game over: give the cursor back
+// no cursor while you hunt: it only shows in the shop and menus (runs even
+// while paused, so the pause/shop screens get their cursor back)
+function syncCursor() {
+  const playing = wantLock();
+  if (!playing) releaseLock();
+  document.body.classList.toggle('hidecur', playing);
+}
+function updateAim(dt) {
+  syncCursor();
+  edgeTurn(dt || 1 / 60);
   if (player && (G.state === 'playing' || G.state === 'intermission')) {
     player.aim.set(Math.sin(aimYaw), 0, -Math.cos(aimYaw));
     if (!player.ghost) player.group.rotation.y = Math.atan2(player.aim.x, player.aim.z);
@@ -3586,6 +3621,7 @@ function updateAim() {
     crosshair.style.width = (20 * cs) + 'px';
     crosshair.style.height = (20 * cs) + 'px';
     crosshair.style.borderColor = ch > 0 ? '#77ff44' : 'rgba(255,255,255,.9)';
+    crosshair.style.display = ch > 0 ? 'block' : 'none';
   } catch (e) {}
 }
 
@@ -3635,7 +3671,7 @@ function updatePlayerOne(p, inp, dt) {
     // collide at the height you're really at (mid-jump you clear low steps)
     const base = pos.y, air = base + (p.jumpH || 0);
     pos.y = air; resolveObstacles(pos, p.radius, PLAYER_CLIMB);
-    pos.y = settleY(hopOnto(p, base, air, pos.x, pos.z), pos.x, pos.z, dt, true);
+    pos.y = settleY(fallOff(p, hopOnto(p, base, air, pos.x, pos.z), pos.x, pos.z), pos.x, pos.z, dt, true);
   } else resolveObstacles(pos, p.radius);
   // Space: hop (press again only after landing)
   const jumpKey = !!K.Space;
@@ -4695,8 +4731,9 @@ function animate() {
 // keep a co-op host's world going while its tab is hidden — see below).
 function frame(draw) {
   const dt = Math.min(clock.getDelta(), 0.05);
+  syncCursor();
   if (G.paused) { if (draw) renderer.render(scene, camera); return; }
-  updateAim();
+  updateAim(dt);
   if (G.state === 'playing' || G.state === 'intermission') {
     if (simHost()) {
       if (tOn()) {
