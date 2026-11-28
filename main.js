@@ -22,7 +22,7 @@ const ARENA_HALF = 28;
 const PCOLORS = [0x2266cc, 0xcc7722, 0x8833cc, 0x22cccc];
 // Bump on every gameplay-affecting change so co-op partners can confirm
 // matching builds (shown under the menu tabs + lobby status).
-const BUILD = 'cam-1';
+const BUILD = 'kb-1';
 const NET = {
   ws: null, id: -1, slot: 0, host: false, room: null, name: 'Hunter',
   peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'shift', diffPick: 0,
@@ -4510,7 +4510,16 @@ function hurtPlayer(dmg, fromPos, tgt, kbAmt) {
   if (fromPos) {
     const tpp = tgt.group.position;
     const kb = new THREE.Vector3().subVectors(tpp, fromPos); kb.y = 0;
-    if (kb.lengthSq() > 0.001) { kb.normalize().multiplyScalar(kbAmt === undefined ? 0.7 : kbAmt); tpp.add(kb); clampToArena(tpp, tgt.radius); }
+    if (kb.lengthSq() > 0.001) {
+      // slide in small steps against the scenery (at the height you're really
+      // at, mid-jump included) so a shove never buries you inside a column
+      const amt = kbAmt === undefined ? 0.7 : kbAmt, n = Math.max(1, Math.ceil(amt / 0.15));
+      kb.normalize().multiplyScalar(amt / n);
+      for (let k = 0; k < n; k++) {
+        tpp.add(kb); clampToArena(tpp, tgt.radius);
+        if (tOn()) resolveObstacles(tpp, tgt.radius, climbOf(tgt)); else resolveObstacles(tpp, tgt.radius);
+      }
+    }
   }
   updateHUD();
   if (tgt.hp <= 0) { tgt.hp = 0; killPlayer(tgt); }
@@ -4883,20 +4892,24 @@ function updateCamera(dt) {
   // A wall between the camera and you (the red rim, or a tall terrain wall):
   // swing the camera up toward top-down until you're in sight again, then
   // ease back down once it's clear.
-  camTilt += (camTiltFor(camFocus, fx, fz) - camTilt) * (1 - Math.pow(camTiltFor.last > camTilt ? 0.0005 : 0.08, dt));
+  camTilt += (camTiltFor(camFocus, fx, fz) - camTilt) * (1 - Math.pow(camTiltFor.last > camTilt ? 0.00005 : 0.08, dt));
   const back = CAM_R * Math.cos(camTilt), up = CAM_R * Math.sin(camTilt);
-  camera.position.set(camFocus.x - fx * back, camFocus.y + up, camFocus.z - fz * back);
+  // ...and slide the view ahead, so the wall's edge sits near the bottom of
+  // the screen instead of a band of empty dark beyond it
+  const tf = Math.max(0, (camTilt - CAM_TILT0) / (CAM_TILT_MAX - CAM_TILT0));
+  const ahead = tf * up * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 0.5;
+  camera.position.set(camFocus.x - fx * (back - ahead), camFocus.y + up, camFocus.z - fz * (back - ahead));
   if (G.shake > 0) {
     G.shake = Math.max(0, G.shake - dt * 2);
     camera.position.x += (Math.random() - 0.5) * G.shake;
     camera.position.z += (Math.random() - 0.5) * G.shake;
   }
-  look = new THREE.Vector3(camFocus.x + fx * 2, camFocus.y, camFocus.z + fz * 2);
+  look = new THREE.Vector3(camFocus.x + fx * (2 + ahead), camFocus.y, camFocus.z + fz * (2 + ahead));
   camera.lookAt(look);
 }
 
 const camFocus = new THREE.Vector3();
-const CAM_TILT0 = Math.atan2(21, 13), CAM_R = Math.hypot(21, 13), CAM_TILT_MAX = 1.48;
+const CAM_TILT0 = Math.atan2(21, 13), CAM_R = Math.hypot(21, 13), CAM_TILT_MAX = 1.55;
 let camTilt = CAM_TILT0;
 // how tall the scenery is at (x,z): the rim wall outside the arena, or terrain
 function camOccluderH(x, z) {
@@ -4905,10 +4918,13 @@ function camOccluderH(x, z) {
 }
 // the lowest camera angle that sees over everything behind you
 function camTiltFor(f, fx, fz) {
-  const eye = f.y + 1.3;
+  // aim to see your feet, not just your head: the whole hunter stays in view
+  // (low terrain steps only need to clear your head, or the view would
+  // bob at every ledge)
   let need = CAM_TILT0;
-  for (let d = 0.5; d <= 13; d += 0.5) {
-    const h = camOccluderH(f.x - fx * d, f.z - fz * d) + 0.5;
+  for (let d = 0.4; d <= 13; d += 0.3) {
+    const h = camOccluderH(f.x - fx * d, f.z - fz * d) + 0.4;
+    const eye = f.y + (h - f.y > 2.5 ? 0.2 : 1.3);
     if (h > eye) need = Math.max(need, Math.atan2(h - eye, d));
   }
   need = Math.min(CAM_TILT_MAX, need);

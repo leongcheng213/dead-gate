@@ -236,6 +236,28 @@ window.DGTerrain = function (opts) {
     return -1;
   }
 
+  // Hunters only: the nearest spot you could stand at from height y (a
+  // short hop, never across the map). -1 if there's none close by.
+  function nearestStand(i, y, r) {
+    const ix = i % N, iz = (i / N) | 0;
+    for (let d = 1; d <= 8; d++) {
+      let best = -1, bd = INF;
+      for (let dz = -d; dz <= d; dz++) for (let dx = -d; dx <= d; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== d) continue;
+        const x = ix + dx, z = iz + dz;
+        if (x < 1 || z < 1 || x >= N - 1 || z >= N - 1) continue;
+        const j = idx(x, z);
+        if (cur[j] > 2.5 || topOf(cur[j]) - y > 0.6) continue;
+        let room = true;     // enough floor for the body (no wall right there)
+        for (let k = 0; k < 4 && room; k++) { const n = [j - 1, j + 1, j - N, j + N][k]; if (cur[n] > 2.5) room = false; }
+        if (!room) continue;
+        const dd = dx * dx + dz * dz + (lava[j] ? 50 : 0);
+        if (dd < bd) { bd = dd; best = j; }
+      }
+      if (best >= 0) return best;
+    }
+    return -1;
+  }
   T.resolve = function (p, r, climb) {
     if (!T.active) return;
     // inside a column (just crushed, or knocked into it): thrown to open ground
@@ -244,7 +266,8 @@ window.DGTerrain = function (opts) {
       ? (cur[ci] > 2.5 || (T.state !== 'rise' && cur[ci] * STEP - p.y > 1.5))
       : (T.state !== 'rise' && topOf(cur[ci]) - p.y > 1.5);
     if (inside) {
-      const o = nearestOpen(ci, r);
+      let o = climb !== undefined ? nearestStand(ci, p.y, r) : -1;
+      if (o < 0) o = nearestOpen(ci, r);
       if (o >= 0) { p.x = cOf(o % N); p.z = cOf((o / N) | 0); }
     }
     const y = p.y;
