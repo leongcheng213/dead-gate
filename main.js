@@ -22,7 +22,7 @@ const ARENA_HALF = 28;
 const PCOLORS = [0x2266cc, 0xcc7722, 0x8833cc, 0x22cccc];
 // Bump on every gameplay-affecting change so co-op partners can confirm
 // matching builds (shown under the menu tabs + lobby status).
-const BUILD = 'pred-2';
+const BUILD = 'p2p-1';
 const NET = {
   ws: null, id: -1, slot: 0, host: false, room: null, name: 'Hunter',
   peers: [], seq: 0, snapTimer: 0, inTimer: 0, mapPick: 'shift', diffPick: 0,
@@ -141,6 +141,137 @@ function netSend(o) {
     if (NET.ws && NET.ws.readyState === 1) NET.ws.send(JSON.stringify(o));
   } catch (e) {}
 }
+// ---- Direct link (WebRTC). The relay server only introduces the browsers;
+// after that, inputs (guest -> host) and snapshots (host -> guest) go
+// straight between the two PCs: friends in the same city see ~10-30 ms
+// instead of a trip to the server and back twice. Everything else (events,
+// buys, chat-like messages) stays on the reliable relay. If a network blocks
+// direct links, the game just keeps using the relay.
+const RTC_CFG = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] };
+NET.rtc = {};   // slot -> { pc, dc, q: queued ICE candidates }
+function rtcOpen(slot) { const r = NET.rtc[slot]; return !!(r && r.dc && r.dc.readyState === 'open'); }
+function rtcClose(slot) {
+  const r = NET.rtc[slot];
+  if (!r) return;
+  delete NET.rtc[slot];
+  try { if (r.dc) r.dc.close(); } catch (e) {}
+  try { r.pc.close(); } catch (e) {}
+  rtcStatus();
+}
+function rtcCloseAll() { for (const k of Object.keys(NET.rtc)) rtcClose(+k); clearTimeout(NET.rtcTimer); }
+function rtcWire(slot, dc) {
+  dc.onopen = () => rtcStatus();
+  dc.onclose = () => rtcStatus();
+  dc.onmessage = (ev) => {
+    let m = null;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (!m || (m.t !== 'in' && m.t !== 'snap')) return;   // the direct link only carries these two
+    m.from = slot; m._dc = 1;
+    handleNetMsg(m);
+  };
+}
+function rtcMakePc(slot) {
+  const pc = new RTCPeerConnection(RTC_CFG);
+  NET.rtc[slot] = { pc, dc: null, q: [] };
+  pc.onicecandidate = (e) => { if (e.candidate) netSend({ t: 'rtc', to: slot, cand: e.candidate }); };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { if (NET.rtc[slot] && NET.rtc[slot].pc === pc) rtcClose(slot); }
+    rtcStatus();
+  };
+  return pc;
+}
+async function rtcFlush(slot) {
+  const r = NET.rtc[slot];
+  if (!r || !r.pc.remoteDescription) return;
+  while (r.q.length) { try { await r.pc.addIceCandidate(r.q.shift()); } catch (e) {} }
+}
+// guest: ask the host for a direct link right after joining
+async function rtcStartGuest() {
+  if (!window.RTCPeerConnection || isHost() || !NET.room) return;
+  rtcClose(0);
+  try {
+    const pc = rtcMakePc(0);
+    const dc = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
+    NET.rtc[0].dc = dc;
+    rtcWire(0, dc);
+    await pc.setLocalDescription(await pc.createOffer());
+    netSend({ t: 'rtc', to: 0, sdp: pc.localDescription });
+  } catch (e) { rtcClose(0); }
+  clearTimeout(NET.rtcTimer);
+  NET.rtcTimer = setTimeout(() => {
+    if (!rtcOpen(0) && NET.room) netSay('Direct link blocked on this network: using the relay server (more lag)');
+  }, 9000);
+}
+async function rtcOnSignal(msg) {
+  if (msg.to !== NET.slot || !window.RTCPeerConnection) return;
+  const from = msg.from | 0;
+  try {
+    if (msg.sdp && msg.sdp.type === 'offer' && isHost()) {
+      rtcClose(from);
+      const pc = rtcMakePc(from);
+      pc.ondatachannel = (e) => { if (NET.rtc[from]) { NET.rtc[from].dc = e.channel; rtcWire(from, e.channel); } };
+      await pc.setRemoteDescription(msg.sdp);
+      await pc.setLocalDescription(await pc.createAnswer());
+      netSend({ t: 'rtc', to: from, sdp: pc.localDescription });
+      await rtcFlush(from);
+    } else if (msg.sdp && msg.sdp.type === 'answer') {
+      const r = NET.rtc[from];
+      if (r) { await r.pc.setRemoteDescription(msg.sdp); await rtcFlush(from); }
+    } else if (msg.cand) {
+      const r = NET.rtc[from];
+      if (!r) return;
+      if (r.pc.remoteDescription) await r.pc.addIceCandidate(msg.cand); else r.q.push(msg.cand);
+    }
+  } catch (e) {}
+}
+// how each mate is connected: shown in the lobby and as a small in-game tag
+function rtcStatus() {
+  try {
+    if (!isNet()) return;
+    if (isHost()) {
+      const mates = (NET.peers || []).filter((m) => m.slot !== NET.slot);
+      const direct = mates.filter((m) => rtcOpen(m.slot)).length;
+      if (mates.length) netSay(`⚡ Direct link: ${direct}/${mates.length} mate${mates.length > 1 ? 's' : ''}` + (direct < mates.length ? ' (others via relay)' : ''));
+    } else if (rtcOpen(0)) netSay('⚡ Direct link to the host (lowest lag)');
+  } catch (e) {}
+}
+function linkTag() {
+  let el = document.getElementById('net-link');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'net-link';
+    el.style.cssText = 'position:fixed;left:14px;bottom:86px;z-index:6;font:700 12px sans-serif;padding:3px 9px;border-radius:10px;background:rgba(0,0,0,.55);pointer-events:none;display:none';
+    document.body.appendChild(el);
+  }
+  const playing = isNet() && typeof G !== 'undefined' && (G.state === 'playing' || G.state === 'intermission');
+  if (!playing) { el.style.display = 'none'; return; }
+  let direct;
+  if (isHost()) {
+    const mates = (NET.peers || []).filter((m) => m.slot !== NET.slot);
+    direct = mates.length > 0 && mates.every((m) => rtcOpen(m.slot));
+  } else direct = rtcOpen(0);
+  el.style.display = 'block';
+  el.style.color = direct ? '#7dff9a' : '#ffcc66';
+  el.textContent = direct ? '⚡ DIRECT LINK' : '🌐 RELAY';
+}
+// guest -> host input: direct if we can (weapon switches also go reliably)
+function netSendInput(o) {
+  if (rtcOpen(0)) {
+    try { NET.rtc[0].dc.send(JSON.stringify(o)); } catch (e) { netSend(o); return; }
+    if (o.wsel >= 0) netSend(o);
+  } else netSend(o);
+}
+// host -> guests snapshot: direct to every linked mate, relay only if needed
+function netSendSnapshot(o) {
+  const str = JSON.stringify(o);
+  let relay = false;
+  for (const m of (NET.peers || [])) {
+    if (m.slot === NET.slot) continue;
+    if (rtcOpen(m.slot)) { try { NET.rtc[m.slot].dc.send(str); } catch (e) { relay = true; } }
+    else relay = true;
+  }
+  if (relay) { try { if (NET.ws && NET.ws.readyState === 1) NET.ws.send(str); } catch (e) {} }
+}
 function netEv(o) {
   if (!isHost()) return;
   try {
@@ -248,6 +379,7 @@ function ensurePlayersForPeers() {
   } catch (e) {}
 }
 function netConnect(create, code) {
+  rtcCloseAll(); NET.lastSnap = undefined;
   try { if (NET.ws) { try { NET.ws.close(); } catch (e) {} } } catch (e) {}
   NET.ws = null; NET.room = null; NET.host = false; NET.peers = [];
   const nameEl = document.getElementById('net-name');
@@ -274,6 +406,7 @@ function netConnect(create, code) {
     handleNetMsg(msg);
   };
   ws.onclose = () => {
+    rtcCloseAll();
     const wasRoom = !!NET.room;
     const wasPlaying = (typeof G !== 'undefined') && (G.state === 'playing' || G.state === 'intermission');
     NET.ws = null; NET.room = null; NET.host = false;
@@ -293,6 +426,7 @@ function netConnect(create, code) {
 window.netCreate = function () { NET.mapPick = NET.mapPick || 'shift'; netConnect(true); };
 window.netJoin = function () { netConnect(false); };
 window.netLeave = function () {
+  rtcCloseAll();
   try { if (NET.ws) { try { NET.ws.close(); } catch (e) {} } } catch (e) {}
   NET.ws = null; NET.room = null; NET.host = false; NET.peers = [];
   NET.snapTimer = 0; NET.inTimer = 0; NET.pendingWsel = -1;
@@ -332,12 +466,17 @@ function handleNetMsg(msg) {
     NET.id = msg.id; NET.slot = msg.slot || 0; NET.room = msg.room; NET.host = !!msg.host;
     netSay('Joined room ' + NET.room + (NET.host ? ' as host' : ''));
     updateLobbyUI();
+    if (!NET.host) setTimeout(rtcStartGuest, 300);
     return;
   }
+  if (t === 'rtc') { rtcOnSignal(msg); return; }
   if (t === 'roster') {
     NET.peers = msg.players || [];
     if (NET.room && msg.room) NET.room = msg.room;
     updateLobbyUI();
+    // drop direct links to mates who left
+    for (const k of Object.keys(NET.rtc)) if (!NET.peers.some((m) => m.slot === +k)) rtcClose(+k);
+    rtcStatus();
     // someone joined: tell them what the host has already picked
     if (isHost()) {
       netSend({ t: 'map', map: NET.mapPick || 'shift' });
@@ -386,6 +525,11 @@ function handleNetMsg(msg) {
     const p = players[from];
     if (!p) return;
     p.net = p.net || {};
+    // a late copy (relay vs direct, or reordered): only take its weapon switch
+    if (msg.sq !== undefined && p.net.sq !== undefined && msg.sq <= p.net.sq && p.net.sq - msg.sq < 300) {
+      if (msg.wsel !== undefined && msg.wsel >= 0) p.net.wsel = msg.wsel;
+      return;
+    }
     p.net.keys = msg.keys || {};
     p.net.ax = (msg.ax === undefined) ? 0 : msg.ax;
     p.net.az = (msg.az === undefined) ? -1 : msg.az;
@@ -411,6 +555,10 @@ function handleNetMsg(msg) {
   }
   if (t === 'snap') {
     if (isHost()) return; // host never applies snapshots
+    if (!msg._dc && rtcOpen(0)) return;   // relay copy: we get these directly
+    // the direct link may drop or reorder a snapshot: never step backwards
+    if (msg.seq !== undefined && NET.lastSnap !== undefined && msg.seq <= NET.lastSnap && NET.lastSnap - msg.seq < 2000) return;
+    NET.lastSnap = msg.seq;
     applySnapshot(msg);
     return;
   }
@@ -906,7 +1054,7 @@ function netTick(dt) {
       if (NET.snapTimer >= 0.05) { // ~20Hz: guests interpolate between these
         NET.snapTimer = 0;
         if (typeof G !== 'undefined' && (G.state === 'playing' || G.state === 'intermission')) {
-          try { netSend(buildSnapshot()); } catch (e) {}
+          try { netSendSnapshot(buildSnapshot()); } catch (e) {}
         }
       }
     } else {
@@ -926,7 +1074,7 @@ function netTick(dt) {
         NET.inSq = (NET.inSq || 0) + 1;
         try {
           const gp = player.group.position, jh = player.jumpH || 0;
-          netSend({ t: 'in', sq: NET.inSq, keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!G.mouseFireHeld, wsel,
+          netSendInput({ t: 'in', sq: NET.inSq, keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!G.mouseFireHeld, wsel,
             px: +gp.x.toFixed(3), pz: +gp.z.toFixed(3), py: +(gp.y - jh).toFixed(3), jh: +jh.toFixed(3), tp: player._tp || 0 });
         } catch (e) {}
         if (wsel >= 0) NET.pendingWsel = -1;
@@ -3589,6 +3737,7 @@ const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 // no cursor while you hunt: it only shows in the shop and menus (runs even
 // while paused, so the pause/shop screens get their cursor back)
 function syncCursor() {
+  try { linkTag(); } catch (e) {}
   const playing = wantLock();
   if (!playing) releaseLock();
   document.body.classList.toggle('hidecur', playing);
