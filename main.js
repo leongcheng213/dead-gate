@@ -393,6 +393,10 @@ function handleNetMsg(msg) {
     if (msg.wsel !== undefined) p.net.wsel = msg.wsel;
     p.net._t = performance.now();
     if (msg.sq !== undefined) p.net.sq = msg.sq | 0;   // last input the host has (guest replays the rest)
+    // the guest's own position (guests move themselves; see updatePlayerOne)
+    if (Number.isFinite(msg.px) && Number.isFinite(msg.pz)) {
+      p.net.px = msg.px; p.net.pz = msg.pz; p.net.py = +msg.py || 0; p.net.jh = +msg.jh || 0; p.net.tp = msg.tp | 0;
+    }
     return;
   }
   if (t === 'buy') {
@@ -452,7 +456,7 @@ function buildSnapshot() {
     if (!p || !p.group) continue;
     ps.push({
       slot: p.slot, x: +p.group.position.x.toFixed(3), z: +p.group.position.z.toFixed(3), y: +p.group.position.y.toFixed(2),
-      sq: (p.net && p.net.sq) || 0,
+      sq: (p.net && p.net.sq) || 0, tp: p.tp || 0,
       ax: +(p.aim ? p.aim.x : 0).toFixed(3), az: +(p.aim ? p.aim.z : -1).toFixed(3),
       hp: Math.ceil(p.hp), maxHp: p.maxHp, alive: !!p.alive, wi: p.weaponIndex,
       mny: Math.round(p.money || 0), spd: +(+p.speed || 9).toFixed(2),
@@ -602,21 +606,19 @@ function applySnapshot(s) {
         // Teleport-scale jumps (revive/rebirth/round-start) snap immediately.
         // Aim/rotation stay local too — the snapshot only echoes our own input.
         if (p === player && p.group) {
-          // Reconcile: the host has applied our inputs up to d.sq. Start from
-          // its position, replay what we've done since, and ease toward that
-          // -- so you only get corrected when you truly disagree with the host.
-          NET.pred = (NET.pred || []).filter((e) => e.sq > (d.sq || 0));
-          let tx = d.x, tz = d.z;
-          for (const e of NET.pred) { tx += e.dx; tz += e.dz; }
+          // Your own hunter moves on YOUR screen and the host takes your word
+          // for where you are (no rubber-banding). The host's position only
+          // wins on a real teleport (round start, revive, reborn) or while
+          // you're lying dead.
           const pos = p.group.position;
-          const ex = tx - pos.x - (p._cx || 0), ez = tz - pos.z - (p._cz || 0);
-          const e2 = ex * ex + ez * ez;
-          if (!p._synced || e2 > 9 || !(p.alive || p.ghost)) {   // first contact, teleport, or dead: snap
-            pos.x = tx; pos.z = tz; p._cx = 0; p._cz = 0; p._synced = true;
-            p._baseY = groundY(tx, tz);
-          } else if (e2 > 0.0025) {
-            p._cx = (p._cx || 0) + ex; p._cz = (p._cz || 0) + ez;
+          const tp = d.tp || 0;
+          if (!p._synced || tp !== (p._tp || 0) || (!d.alive && !d.gh)) {
+            pos.x = d.x; pos.z = d.z; p._cx = 0; p._cz = 0; p._synced = true;
+            p._baseY = groundY(d.x, d.z); p.jumpH = 0; p.jumpV = 0;
+            pos.y = p._baseY;
           }
+          p._tp = tp;
+          NET.pred = [];
         } else {
           p.aim.set(d.ax || 0, 0, (d.az === undefined ? -1 : d.az));
           if (p.aim.lengthSq() > 0.04) p.group.rotation.y = Math.atan2(p.aim.x, p.aim.z);
@@ -923,7 +925,9 @@ function netTick(dt) {
         NET.inTimer = 0; NET.lastSig = sig;
         NET.inSq = (NET.inSq || 0) + 1;
         try {
-          netSend({ t: 'in', sq: NET.inSq, keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!G.mouseFireHeld, wsel });
+          const gp = player.group.position, jh = player.jumpH || 0;
+          netSend({ t: 'in', sq: NET.inSq, keys: k, ax: +(player.aim.x || 0).toFixed(3), az: +(player.aim.z || 0).toFixed(3), fire: !!G.mouseFireHeld, wsel,
+            px: +gp.x.toFixed(3), pz: +gp.z.toFixed(3), py: +(gp.y - jh).toFixed(3), jh: +jh.toFixed(3), tp: player._tp || 0 });
         } catch (e) {}
         if (wsel >= 0) NET.pendingWsel = -1;
       }
@@ -2965,7 +2969,7 @@ function startRound(n) {
     // Top up with First Aid (E / shop) before the wave hits.
     p.hurtCd = 0;
     p.charging = false; p.chargeT = 0;
-    if (out) p.group.position.set((p.slot - 1.5) * 3, 0, 12);
+    if (out) { p.group.position.set((p.slot - 1.5) * 3, 0, 12); p.tp = (p.tp || 0) + 1; }
   }
   G.isBossRound = (n % 10 === 0);
   G.bossQueue = [];
@@ -3652,8 +3656,23 @@ function updatePlayerOne(p, inp, dt) {
   const K = inp.keys || {};
   const fx = p === player ? p.aim.x : (inp.ax || 0), fz = p === player ? p.aim.z : (inp.az === undefined ? -1 : inp.az);
   let [mx, mz] = moveDir(K, fx, fz);
-  const len = Math.hypot(mx, mz);
+  let len = Math.hypot(mx, mz);
   const pos = p.group.position;
+  // Guests move themselves (prediction on their screen is the truth); the
+  // host just glides its copy to the reported spot. Until a guest has
+  // acknowledged a teleport (tp), the host keeps simulating it from keys.
+  const nt = p !== player && p.net;
+  if (nt && nt.px !== undefined && (nt.tp | 0) === (p.tp || 0)) {
+    const k = Math.min(1, dt * 20);
+    const ty = nt.py + (nt.jh || 0);
+    pos.x += (nt.px - pos.x) * k; pos.z += (nt.pz - pos.z) * k; pos.y += (ty - pos.y) * k;
+    clampToArena(pos, p.radius);
+    p.jumpH = nt.jh || 0;
+    p.jumpHeld = !!K.Space;
+    len = 0; mx = 0; mz = 0;
+    p._netMoved = true;
+  } else p._netMoved = false;
+  if (!p._netMoved) {
   // jump: everything below works on the feet-on-ground height; the hop is
   // added back on top at the end, so collisions never use the air height
   if (p.jumpH > 0) pos.y -= p.jumpH;
@@ -3686,6 +3705,7 @@ function updatePlayerOne(p, inp, dt) {
     if (p.jumpH <= 0) { p.jumpH = 0; p.jumpV = 0; burst(pos.clone(), 0x8899aa, 0.25); }
   }
   pos.y += p.jumpH || 0;
+  }
 
   if (ghost) return; // ghosts drift but can't shoot, grab coins, or swap weapons
 
@@ -4347,7 +4367,7 @@ function hurtPlayer(dmg, fromPos, tgt, kbAmt) {
 }
 function rebornPlayer(tgt) {
   tgt.hp = tgt.maxHp; tgt.hurtCd = 3; tgt.alive = true;
-  tgt.group.position.set((tgt.slot - 1.5) * 3, 0, 12);
+  tgt.group.position.set((tgt.slot - 1.5) * 3, 0, 12); tgt.tp = (tgt.tp || 0) + 1;
   for (let i = zombies.length - 1; i >= 0; i--) {
     const zp = zombies[i].group.position;
     const dx = zp.x - tgt.group.position.x, dz = zp.z - tgt.group.position.z;
@@ -4469,7 +4489,7 @@ function tryReviveForSlot(slot) {
   p.kit = 0;
   const rescued = best.name;
   // The rescued hunter wakes up where their body fell.
-  try { best.group.position.set(best.corpsePos.x, 0, best.corpsePos.z); } catch (e) {}
+  try { best.group.position.set(best.corpsePos.x, 0, best.corpsePos.z); best.tp = (best.tp || 0) + 1; } catch (e) {}
   revivePlayer(best);
   try { sfx.unlock(); } catch (e) {}
   showBanner('💉 REVIVED!', 1800);
