@@ -60,7 +60,12 @@ def serve_file(conn, path):
     with open(full, 'rb') as f:
         data = f.read()
     _send_head(conn, '200 OK', ctype or 'application/octet-stream', len(data))
-    conn.sendall(data)
+    # Send in 32 KB pieces. Handing Windows a whole 600 KB file in one go
+    # sometimes stalls the tail of the transfer for ~19 s when the browser is
+    # loading several files at once (three.js / main.js then fail to load).
+    mv = memoryview(data)
+    for k in range(0, len(data), 32768):
+        conn.sendall(mv[k:k + 32768])
 
 
 # ---------------- WebSocket framing ----------------
@@ -304,6 +309,17 @@ def handle(conn):
             room_loop(conn, WSReader(conn), state)
         elif method == 'GET':
             serve_file(conn, path)
+            # Graceful close: signal end-of-data, then drain what the browser
+            # still sends. A bare close() with unread bytes sends a TCP reset,
+            # and the browser can throw away the end of a big file (main.js
+            # then fails to load: "Game script failed to start").
+            try:
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(2.0)
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
             conn.close()
         else:
             conn.close()

@@ -190,10 +190,12 @@ function updateLobbyUI() {
       const mk = b.getAttribute('data-map');
       b.classList.toggle('sel', mk === NET.mapPick);
     });
-    // Map + difficulty choice is host-only: guests never see the rows.
+    // Map + difficulty choice is host-only: guests see the host's pick, greyed out.
     try {
-      const mr = document.getElementById('net-maprow');
-      if (mr) mr.style.display = (inRoom && !NET.host) ? 'none' : '';
+      const guest = inRoom && !NET.host;
+      document.querySelectorAll('#net-maprow button').forEach((b) => { b.disabled = guest; });
+      const mh = document.getElementById('net-maphint');
+      if (mh) mh.textContent = guest ? '(the host picks)' : (inRoom ? '(click to choose)' : '');
       const dr = document.getElementById('net-diffrow');
       if (dr) {
         dr.style.display = (inRoom && !NET.host) ? 'none' : '';
@@ -336,6 +338,11 @@ function handleNetMsg(msg) {
     NET.peers = msg.players || [];
     if (NET.room && msg.room) NET.room = msg.room;
     updateLobbyUI();
+    // someone joined: tell them what the host has already picked
+    if (isHost()) {
+      netSend({ t: 'map', map: NET.mapPick || 'shift' });
+      netSend({ t: 'diff', diff: NET.diffPick || 0 });
+    }
     // If a run is already going, add late joiners as spectators-in-waiting.
     try {
       if (typeof G !== 'undefined' && (G.state === 'playing' || G.state === 'intermission')) ensurePlayersForPeers();
@@ -943,7 +950,7 @@ function updateGuestVisuals(dt) {
           if (keys.KeyA || keys.ArrowLeft) mx -= 1;
           if (keys.KeyD || keys.ArrowRight) mx += 1;
           const len = Math.hypot(mx, mz);
-          const climbing = tOn() && base < groundY(pos.x, pos.z) - 0.15;
+          const climbing = false;   // steps need a jump now (no slow auto-climb)
           const bx = pos.x, bz = pos.z;
           if (len > 0) {
             const sp = p.speed * (climbing ? 0.55 : 1) * dt;
@@ -951,8 +958,10 @@ function updateGuestVisuals(dt) {
           }
           clampToArena(pos, p.radius);
           if (tOn()) {
-            pos.y = base; TERRAIN.resolve(pos, p.radius);
-            base = settleY(base, pos.x, pos.z, dt);
+            const air = base + (p.jumpH || 0);
+            pos.y = air; TERRAIN.resolve(pos, p.radius, PLAYER_CLIMB);
+            base = hopOnto(p, base, air, pos.x, pos.z);
+            base = settleY(base, pos.x, pos.z, dt, true);
           } else base = 0;
           NET.pred = NET.pred || [];
           NET.pred.push({ sq: NET.inSq || 0, dx: pos.x - bx, dz: pos.z - bz });
@@ -970,7 +979,7 @@ function updateGuestVisuals(dt) {
             const c = 1 - Math.pow(0.02, dt);
             const ax = (p._cx || 0) * c, az = (p._cz || 0) * c;
             pos.x += ax; pos.z += az; p._cx -= ax; p._cz -= az;
-            if (tOn()) { pos.y = base; TERRAIN.resolve(pos, p.radius); }
+            if (tOn()) { pos.y = base + (p.jumpH || 0); TERRAIN.resolve(pos, p.radius, PLAYER_CLIMB); }
           }
           p._baseY = base;
           pos.y = base + (p.jumpH || 0);
@@ -1005,7 +1014,7 @@ function updateGuestVisuals(dt) {
             dir.normalize();
             const pp = player.group.position;
             const feet = tOn() ? (player._baseY || 0) : 0;
-            const rangeM = 1 + 0.2 * Math.max(0, Math.round(feet));
+            const rangeM = 1 + 0.2 * Math.max(0, Math.min(2, Math.round(feet)));
             const r = w.kind === 'gun' ? (w.pellets > 1 ? 0.11 : 0.14) : 0.2;
             for (let i = 0; i < (w.pellets || 1); i++) {
               const a = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 2 * (w.spread || 0);
@@ -1105,7 +1114,7 @@ const MAPS = {
     sky: 0x080b10, light: 0x8aa6bb, lightIntensity: 0.95,
     speedMult: 1.0, hpMult: 1.0, scoreMult: 1.3,
     terrain: true,
-    palette: { l0: 0x2c4752, l1: 0x44727a, l2: 0x6aa09c, wall: 0x5a2c38 },
+    palette: { l0: 0x2c4752, l1: 0x44727a, l2: 0x6aa09c, wall: 0x7a2630 },
     desc: 'shifting'
   },
   // Prototype: a light-tile floor running fast, readable trap patterns (flashfloor.js).
@@ -1351,9 +1360,20 @@ function announceFlash(plan, n, count) {
 // zombie's swipe, but never lets you up a cliff you couldn't step up.
 const JUMP_V = 7.6, JUMP_G = 24;
 function groundY(x, z) { return tOn() ? TERRAIN.heightAt(x, z) : 0; }
+// Hunters never walk up a step: anything higher than this above your feet is
+// a wall until you jump high enough to land on it.
+const PLAYER_CLIMB = 0.08;
+// Mid-jump over a higher ledge: land on it (the hop carries on from there).
+function hopOnto(p, base, air, x, z) {
+  if (!(p.jumpH > 0)) return base;
+  const g = TERRAIN.heightAt(x, z, air);
+  if (g > base + 0.01) { p.jumpH = Math.max(0.001, air - g); return g; }
+  return base;
+}
 // Feet follow the terrain: climb a step over a beat, drop fast, ride rising columns.
-function settleY(gy, x, z, dt) {
-  const target = groundY(x, z);
+// hunter=true: only what's at or below your feet counts (no auto step-up).
+function settleY(gy, x, z, dt, hunter) {
+  const target = hunter ? TERRAIN.heightAt(x, z, gy) : groundY(x, z);
   if (TERRAIN.state === 'rise' || target - gy > 1.6) return target;
   if (target > gy) return Math.min(target, gy + 7 * dt);
   // off a ledge: a quick fall (no snapping), so a cliff drop reads as a drop
@@ -1589,6 +1609,29 @@ function addGlowPool(x, z, size, color, opacity) {
   m.rotation.x = -Math.PI / 2;
   m.position.set(x, 0.04, z);
   worldGroup.add(m);
+}
+const RED_WALL = 0x7a2630;
+function buildRimWall() {
+  const V = window.DGVoxel;
+  const C = 0.5, H = V ? V.WALL_TOP : 9, T = 2;           // 0.5 cells, 2 cells thick
+  const n = Math.round(ARENA_HALF * 2 / C);
+  const cells = [];
+  for (let gz = -T; gz < n + T; gz++) for (let gx = -T; gx < n + T; gx++) {
+    if (gx >= 0 && gz >= 0 && gx < n && gz < n) continue;
+    cells.push([-ARENA_HALF + (gx + 0.5) * C, -ARENA_HALF + (gz + 0.5) * C]);
+  }
+  const geo = V ? V.tallGeo(C, H) : new THREE.BoxGeometry(C, H, C);
+  let mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: V ? V.texture() : null, roughness: 0.95 });
+  if (V) mat = V.applyCut(mat);
+  const mesh = new THREE.InstancedMesh(geo, mat, cells.length);
+  const m4 = new THREE.Matrix4(), col = new THREE.Color();
+  cells.forEach((c, k) => {
+    m4.makeTranslation(c[0], H / 2, c[1]);
+    mesh.setMatrixAt(k, m4);
+    mesh.setColorAt(k, col.setHex(RED_WALL).multiplyScalar(0.92 + Math.random() * 0.16));
+  });
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  worldGroup.add(mesh);
 }
 // Ruined silhouette: merlons on the walls, torch-bounce rim light,
 // lit alcoves on the north wall. All static unit boxes.
@@ -1874,19 +1917,9 @@ function buildMap(mapKey) {
     worldGroup.add(ground);
   }
 
-  // walls
-  const wallMat = new THREE.MeshStandardMaterial({ color: cfg.wall, roughness: 0.95 });
-  const wallH = 3, wallT = 1;
-  const mkWall = (x, z, w, d) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, wallH, d), wallMat);
-    m.position.set(x, wallH / 2, z); m.castShadow = true; m.receiveShadow = true;
-    worldGroup.add(m);
-  };
-  mkWall(0, -ARENA_HALF - 0.5, ARENA_HALF * 2 + 2, wallT);
-  mkWall(0, ARENA_HALF + 0.5, ARENA_HALF * 2 + 2, wallT);
-  mkWall(-ARENA_HALF - 0.5, 0, wallT, ARENA_HALF * 2 + 2);
-  mkWall(ARENA_HALF + 0.5, 0, wallT, ARENA_HALF * 2 + 2);
-  dressWalls();
+  // walls: the arena rim is a ring of the same red voxel walls the Shifting
+  // Grounds raise inside (9 units tall, see-through when you're behind them)
+  buildRimWall();
   if (!cfg.terrain && !cfg.flash) scatterRubble();
 
   // No fixed gates on any map: the horde climbs out of clefts (Shifting
@@ -2679,7 +2712,7 @@ function fireWeapon(p) {
   const feet = tOn() ? p.group.position.y : 0;
   start.y = feet + 1.2;
   // high ground: +20% range per level you stand above the floor
-  const rangeM = 1 + 0.2 * Math.max(0, Math.round(feet));
+  const rangeM = 1 + 0.2 * Math.max(0, Math.min(2, Math.round(feet)));
   for (let i = 0; i < w.pellets; i++) {
     const spread = w.spread;
     const a = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 2 * spread;
@@ -2783,8 +2816,8 @@ function clampToArena(p, r) {
   p.x = Math.max(-ARENA_HALF + r, Math.min(ARENA_HALF - r, p.x));
   p.z = Math.max(-ARENA_HALF + r, Math.min(ARENA_HALF - r, p.z));
 }
-function resolveObstacles(p, r) {
-  if (tOn()) TERRAIN.resolve(p, r); // columns > 1 step above your feet are walls
+function resolveObstacles(p, r, climb) {
+  if (tOn()) TERRAIN.resolve(p, r, climb); // zombies: columns > 1 step up are walls; hunters: any step up
   for (const ob of obstacles) {
     const cx = Math.max(ob.x - ob.hx, Math.min(ob.x + ob.hx, p.x));
     const cz = Math.max(ob.z - ob.hz, Math.min(ob.z + ob.hz, p.z));
@@ -3557,7 +3590,7 @@ function updatePlayerOne(p, inp, dt) {
   if (p.jumpH > 0) pos.y -= p.jumpH;
   if (!tOn()) pos.y = 0;
   // mid-climb (feet still below the step you walked onto) you move slower
-  const climbing = tOn() && pos.y < groundY(pos.x, pos.z) - 0.15;
+  const climbing = false;   // steps need a jump now (no slow auto-climb)
   if (len > 0) {
     mx /= len; mz /= len;
     const spd = p.speed * (climbing ? 0.55 : 1);
@@ -3565,8 +3598,12 @@ function updatePlayerOne(p, inp, dt) {
     pos.z += mz * spd * dt;
   }
   clampToArena(pos, p.radius);
-  resolveObstacles(pos, p.radius);
-  if (tOn()) pos.y = settleY(pos.y, pos.x, pos.z, dt);
+  if (tOn()) {
+    // collide at the height you're really at (mid-jump you clear low steps)
+    const base = pos.y, air = base + (p.jumpH || 0);
+    pos.y = air; resolveObstacles(pos, p.radius, PLAYER_CLIMB);
+    pos.y = settleY(hopOnto(p, base, air, pos.x, pos.z), pos.x, pos.z, dt, true);
+  } else resolveObstacles(pos, p.radius);
   // Space: hop (press again only after landing)
   const jumpKey = !!K.Space;
   if (jumpKey && !p.jumpHeld && !ghost && !(p.jumpH > 0) && !climbing) {
@@ -3610,14 +3647,19 @@ function updatePlayerOne(p, inp, dt) {
   // terrain traps: a column rising into a wall under you crushes + throws you
   // off; lava burns while you stand in it. Both are telegraphed by the shift.
   if (tOn()) {
-    if (TERRAIN.crushing(pos.x, pos.z) && p.crushId !== TERRAIN.shiftId) {
-      p.crushId = TERRAIN.shiftId;
-      p.hurtCd = 0;
-      hurtPlayer(Math.round(p.maxHp * 0.3), null, p);
-      burst(pos.clone(), 0xff2222, 1.1);
-      if (p === player) { G.shake = Math.min(1, G.shake + 0.6); showMessage('💥 CRUSHED! Get off the RED tiles when the ground shifts', 2400); }
+    // a wall rose under you (or you walked onto one): you ride it up, but
+    // standing on RED drains HP until you drop off the edge
+    const feetY = pos.y - (p.jumpH || 0);
+    if ((p.jumpH || 0) < 0.25 && TERRAIN.onWall(pos.x, pos.z, feetY)) {
+      p.wallCd = (p.wallCd || 0) - dt;
+      if (p.wallCd <= 0) {
+        p.wallCd = 0.5;
+        hurtPlayer(Math.max(2, Math.round(p.maxHp * 0.06)), null, p);
+        burst(pos.clone(), 0xff2222, 0.5);
+        if (p === player && !p.wallMsg) { p.wallMsg = true; showMessage('🟥 You\'re on a RED wall — it drains HP. Drop off the edge!', 2600); }
+      }
       if (!p.alive) return;
-    }
+    } else { p.wallCd = 0; if (TERRAIN.state === 'idle') p.wallMsg = false; }
     if (TERRAIN.isLava(pos.x, pos.z) && pos.y < groundY(pos.x, pos.z) + 0.3) {
       if (p.hurtCd <= 0) {
         hurtPlayer(zdmg(3 + G.round * 0.3), null, p);
@@ -4594,6 +4636,7 @@ function updateCamera(dt) {
   const p = focus.group.position;
   try { fillLight.position.set(p.x, 7, p.z + 2); } catch (e) {}
   const fy = tOn() ? p.y : 0;
+  try { window.DGVoxel.cut.value.set(p.x, fy, p.z); } catch (e) {}
   const desired = new THREE.Vector3(p.x, fy, p.z).add(new THREE.Vector3(0, 21, 13));
   if (G.shake > 0) {
     G.shake = Math.max(0, G.shake - dt * 2);

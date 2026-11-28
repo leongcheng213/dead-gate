@@ -14,6 +14,65 @@
 if (!window.THREE) return;
 const THREE = window.THREE;
 
+// Tall voxel column: one box whose side texture repeats once per unit of
+// height, so a 9-high wall reads as 9 stacked voxels in a single draw.
+let voxTexShared = null;
+function makeVoxelTexture(repeat) {
+  const S = 16;
+  const cv = document.createElement('canvas'); cv.width = cv.height = S;
+  const cx = cv.getContext('2d');
+  cx.fillStyle = '#cfcfcf'; cx.fillRect(0, 0, S, S);
+  for (let k = 0; k < 14; k++) {
+    const v = 180 + Math.floor(Math.random() * 50);
+    cx.fillStyle = `rgb(${v},${v},${v})`;
+    cx.fillRect(1 + Math.floor(Math.random() * (S - 2)), 1 + Math.floor(Math.random() * (S - 2)), 1, 1);
+  }
+  cx.fillStyle = '#ffffff'; cx.fillRect(0, 0, S, 1); cx.fillRect(0, 0, 1, S);
+  cx.fillStyle = '#777777'; cx.fillRect(0, S - 1, S, 1); cx.fillRect(S - 1, 0, 1, S);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  if (repeat) tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+function tallVoxelGeo(w, h) {
+  const geo = new THREE.BoxGeometry(w, h, w);
+  const uv = geo.attributes.uv;
+  // faces: +x -x +y -y +z -z, 4 verts each; stretch V on the four sides
+  for (const f of [0, 1, 4, 5]) for (let k = 0; k < 4; k++) uv.setY(f * 4 + k, uv.getY(f * 4 + k) * h);
+  uv.needsUpdate = true;
+  return geo;
+}
+// Cutaway: tall walls between the camera and your hunter turn see-through
+// (anything above chest height in a wedge on the camera side is skipped).
+const cutU = { value: new THREE.Vector3(0, -999, 0) };
+function applyCut(mat) {
+  const NL = String.fromCharCode(10);
+  const VS = ['#include <project_vertex>',
+    '  vec4 cw = vec4(transformed, 1.0);',
+    '#ifdef USE_INSTANCING',
+    '  cw = instanceMatrix * cw;',
+    '#endif',
+    '  vCutW = (modelMatrix * cw).xyz;'].join(NL);
+  const FS = ['#include <clipping_planes_fragment>',
+    '  { float dy = vCutW.y - uCut.y; float dz = vCutW.z - uCut.z;',
+    '    if (dy > 0.9 && dz > -0.6 && dz < dy * 0.62 + 0.9 && abs(vCutW.x - uCut.x) < 2.8 + max(dz, 0.0) * 0.25) discard; }'].join(NL);
+  mat.onBeforeCompile = function (sh) {
+    sh.uniforms.uCut = cutU;
+    sh.vertexShader = 'varying vec3 vCutW;' + NL + sh.vertexShader.replace('#include <project_vertex>', VS);
+    sh.fragmentShader = 'uniform vec3 uCut;' + NL + 'varying vec3 vCutW;' + NL + sh.fragmentShader.replace('#include <clipping_planes_fragment>', FS);
+  };
+  mat.customProgramCacheKey = function () { return 'dgcut'; };
+  return mat;
+}
+window.DGVoxel = {
+  texture() { return voxTexShared || (voxTexShared = makeVoxelTexture(true)); },
+  tallGeo: tallVoxelGeo,
+  applyCut,
+  cut: cutU,
+  WALL_TOP: 9,
+};
+
 window.DGTerrain = function (opts) {
   const HALF = opts.half;                  // arena half size (world units)
   const SUB = 4;                           // pixels per old 2-unit tile, per side
@@ -22,7 +81,13 @@ window.DGTerrain = function (opts) {
   const N = Math.round(HALF * 2 / CELL);   // cells per side (112)
   const NC = N * N;
   const WALL = 3;
+  // Walls stand 9 units tall (3x a normal 3-level stack) so nobody mistakes
+  // them for something climbable. Levels 0..2 are 1 unit each; the last
+  // level (2 -> 3) stretches up to the wall top.
+  const WALL_TOP = 9;
+  function topOf(c) { return (c <= 2 ? c : c <= 3 ? 2 + (c - 2) * (WALL_TOP - 2) : WALL_TOP + (c - 3)) * STEP; }
   const LAYERS = 4;                        // max voxels drawn per column
+  const EXT_H = 9;                         // wall extension box under the top voxels
   const MAX_CLEFTS = 6;
   const INF = 1e9;
 
@@ -40,7 +105,7 @@ window.DGTerrain = function (opts) {
   for (let i = 0; i < NC; i++) jit[i] = (Math.random() - 0.5) * 0.16;
 
   const T = {
-    CELL, STEP, N, WALL, SUB,
+    CELL, STEP, N, WALL, SUB, WALL_TOP, topOf,
     active: false,
     state: 'idle',        // idle | warn | rise
     kind: 'full',         // full (between waves) | local (aftershock)
@@ -93,14 +158,30 @@ window.DGTerrain = function (opts) {
     return anyReach;
   };
 
-  function solidFor(i, y) { return cur[i] > 2.5 || (cur[i] * STEP - y) > 1.5; }
+  // A column you stood on (or above) when the shift began lifts you with it.
+  function ridable(i, y) { return T.state === 'rise' && topOf(from[i]) <= y + 0.3; }
+  // climb undefined: the horde's rule (step up 1, walls always solid).
+  // climb given (hunters): anything more than `climb` above your feet is a wall
+  // -- with climb ~0 you only get up a step by jumping onto it.
+  function solidFor(i, y, climb) {
+    if (climb === undefined) return cur[i] > 2.5 || (cur[i] * STEP - y) > 1.5;
+    if (ridable(i, y)) return false;
+    return topOf(cur[i]) - y > climb;
+  }
   T.solidFor = solidFor;
+  // Standing on top of a wall (it rose under you, or you walked across from one)
+  T.onWall = function (x, z, y) {
+    if (!T.active) return false;
+    const i = cellOf(x, z);
+    return cur[i] > 2.5 && y >= topOf(cur[i]) - 0.6;
+  };
 
   // Feet height: the highest walkable pixel under a small foot pad, so a body
   // doesn't sink into a one-pixel notch at the edge of a ledge.
-  T.heightAt = function (x, z) {
+  T.heightAt = function (x, z, y) {
+    if (y !== undefined) return feetAt(x, z, y);
     const i = cellOf(x, z), base = cur[i];
-    if (base > 2.5) return base * STEP;
+    if (base > 2.5) return topOf(base);
     let h = base;
     const r = 0.3;
     const gx0 = gOf(x - r), gx1 = gOf(x + r), gz0 = gOf(z - r), gz1 = gOf(z + r);
@@ -110,6 +191,23 @@ window.DGTerrain = function (opts) {
     }
     return h * STEP;
   };
+
+  // Hunters: the highest top under the foot pad that is not above your feet
+  // (no automatic step-up), plus anything that is carrying you up.
+  function feetAt(x, z, y) {
+    const r = 0.3;
+    const gx0 = gOf(x - r), gx1 = gOf(x + r), gz0 = gOf(z - r), gz1 = gOf(z + r);
+    let best = -1, low = -1;
+    for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) {
+      const j = idx(gx, gz), t = topOf(cur[j]);
+      if (t > best && (t <= y + 0.08 || ridable(j, y))) best = t;
+      if (cur[j] <= 2.5 && t > low) low = t;
+    }
+    if (best >= 0) return best;
+    // knocked into a column (no floor at or below the feet): stand on the
+    // walkable ground there -- never get popped up onto a wall top
+    return low >= 0 ? low : topOf(cur[cellOf(x, z)]);
+  }
 
   // A column under (x,z) is rising into a wall right now.
   // Checked under the whole foot pad: half your feet on a red pixel is enough.
@@ -160,11 +258,14 @@ window.DGTerrain = function (opts) {
     return -1;
   }
 
-  T.resolve = function (p, r) {
+  T.resolve = function (p, r, climb) {
     if (!T.active) return;
     // inside a column (just crushed, or knocked into it): thrown to open ground
     const ci = cellOf(p.x, p.z);
-    if (cur[ci] > 2.5 || (T.state !== 'rise' && cur[ci] * STEP - p.y > 1.5)) {
+    const inside = climb === undefined
+      ? (cur[ci] > 2.5 || (T.state !== 'rise' && cur[ci] * STEP - p.y > 1.5))
+      : (T.state !== 'rise' && topOf(cur[ci]) - p.y > 1.5);
+    if (inside) {
       const o = nearestOpen(ci, r);
       if (o >= 0) { p.x = cOf(o % N); p.z = cOf((o / N) | 0); }
     }
@@ -174,7 +275,7 @@ window.DGTerrain = function (opts) {
     for (let gz = g0z; gz <= g1z; gz++) {
       for (let gx = g0x; gx <= g1x; gx++) {
         const i = idx(gx, gz);
-        if (!solidFor(i, y)) continue;
+        if (!solidFor(i, y, climb)) continue;
         const x0 = -HALF + gx * CELL, z0 = -HALF + gz * CELL;
         const x1 = x0 + CELL, z1 = z0 + CELL;
         const cx = Math.max(x0, Math.min(x1, p.x));
@@ -199,7 +300,7 @@ window.DGTerrain = function (opts) {
 
   T.blocksPoint = function (x, y, z) {
     if (!T.active) return false;
-    return y < cur[cellOf(x, z)] * STEP - 0.02;
+    return y < topOf(cur[cellOf(x, z)]) - 0.02;
   };
 
   // ---------- look ----------
@@ -220,7 +321,7 @@ window.DGTerrain = function (opts) {
   const tmpM = new THREE.Matrix4();
   const zeroM = new THREE.Matrix4().makeScale(0, 0, 0);
   const shadeK = [], lavaK = [];
-  for (let k = 0; k < LAYERS; k++) { shadeK.push(Math.pow(0.68, k)); lavaK.push(Math.pow(0.5, k)); }
+  for (let k = 0; k <= LAYERS; k++) { shadeK.push(Math.pow(0.68, k)); lavaK.push(Math.pow(0.5, k)); }
 
   function voxelTexture() {
     const S = 16;
@@ -255,6 +356,7 @@ window.DGTerrain = function (opts) {
   }
 
   let lights = [];
+  let ext = null;   // tall lower part of wall columns (one box per cell)
   T.build = function (group) {
     T.active = true;
     T.state = 'idle';
@@ -263,12 +365,16 @@ window.DGTerrain = function (opts) {
     pendingClefts = null;
     lava.fill(0); lavaNext.fill(0); locked.fill(0);
     const geo = new THREE.BoxGeometry(CELL, STEP, CELL);
-    const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: voxelTexture(), roughness: 0.95 });
+    const mat = applyCut(new THREE.MeshStandardMaterial({ color: 0xffffff, map: voxelTexture(), roughness: 0.95 }));
     const mesh = new THREE.InstancedMesh(geo, mat, NC * LAYERS);
     mesh.castShadow = true; mesh.receiveShadow = true;
     mesh.frustumCulled = false;
     T.mesh = mesh;
     group.add(mesh);
+    ext = new THREE.InstancedMesh(tallVoxelGeo(CELL, EXT_H),
+      applyCut(new THREE.MeshStandardMaterial({ color: 0xffffff, map: window.DGVoxel.texture(), roughness: 0.95 })), NC);
+    ext.castShadow = true; ext.receiveShadow = true; ext.frustumCulled = false;
+    group.add(ext);
     const pit = new THREE.Mesh(new THREE.PlaneGeometry(HALF * 2 + 8, HALF * 2 + 8),
       new THREE.MeshBasicMaterial({ color: 0x050608 }));
     pit.rotation.x = -Math.PI / 2; pit.position.y = -LAYERS * STEP - 0.1;
@@ -289,7 +395,8 @@ window.DGTerrain = function (opts) {
     const L = Math.min(WALL, Math.max(0, Math.round(T.state === 'rise' ? tgt[i] : cur[i])));
     const isLava = T.state === 'rise' ? lavaNext[i] : lava[i];
     out.copy(isLava && L < WALL ? lavaCol : levelCols[L]);
-    let m = (isLava ? lavaK[k] : shadeK[k]) * (1 + jit[i]);
+    // walls shade gently so the whole 9-unit face stays red
+    let m = (isLava ? lavaK[k] : L === WALL ? 1 - 0.07 * k : shadeK[k]) * (1 + jit[i]);
     // cliff lip: a pale edge on any pixel with a 2-level drop beside it,
     // so you can see where stepping off is a one-way trip
     if (k === 0 && L === 2 && !isLava) {
@@ -303,25 +410,29 @@ window.DGTerrain = function (opts) {
   }
   // Only the voxels you can actually see are drawn: a column shows as many
   // layers as it stands above its lowest neighbour (the arena rim shows all).
-  function layersFor(i) {
-    const gx = i % N, gz = (i / N) | 0;
-    if (gx === 0 || gz === 0 || gx === N - 1 || gz === N - 1) return LAYERS;
-    const t = cur[i];
-    const m = Math.min(cur[i - 1], cur[i + 1], cur[i - N], cur[i + N]);
-    return Math.max(1, Math.min(LAYERS, Math.ceil(t - m - 0.001)));
+  // (in world units: a wall shows its full 9-unit face)
+  function depthFor(i) {
+    const gx = i % N, gz = (i / N) | 0, t = topOf(cur[i]);
+    if (gx === 0 || gz === 0 || gx === N - 1 || gz === N - 1) return t + LAYERS * STEP;
+    const m = Math.min(topOf(cur[i - 1]), topOf(cur[i + 1]), topOf(cur[i - N]), topOf(cur[i + N]));
+    return t - m;
   }
   function writeMatrices() {
     if (!T.mesh) return;
     for (let i = 0; i < NC; i++) {
       const x = cOf(i % N), z = cOf((i / N) | 0);
-      const top = cur[i] * STEP;
-      const n = layersFor(i);
+      const top = topOf(cur[i]);
+      const d = depthFor(i);
+      const n = Math.max(1, Math.min(LAYERS, Math.ceil(d / STEP - 0.001)));
       for (let k = 0; k < LAYERS; k++) {
         if (k < n) { tmpM.makeTranslation(x, top - (k + 0.5) * STEP, z); T.mesh.setMatrixAt(i * LAYERS + k, tmpM); }
         else T.mesh.setMatrixAt(i * LAYERS + k, zeroM);
       }
+      if (d > LAYERS * STEP + 0.01) { tmpM.makeTranslation(x, top - LAYERS * STEP - EXT_H / 2, z); ext.setMatrixAt(i, tmpM); }
+      else ext.setMatrixAt(i, zeroM);
     }
     T.mesh.instanceMatrix.needsUpdate = true;
+    ext.instanceMatrix.needsUpdate = true;
   }
   function warnOf(i) {
     const now = Math.round(cur[i]);
@@ -346,8 +457,12 @@ window.DGTerrain = function (opts) {
   function writeColors(pulse) {
     if (!T.mesh) return;
     const warn = T.state === 'warn';
-    for (let i = 0; i < NC; i++) colorCell(i, warn ? warnOf(i) : 0, pulse);
+    for (let i = 0; i < NC; i++) {
+      colorCell(i, warn ? warnOf(i) : 0, pulse);
+      ext.setColorAt(i, baseColor(i, LAYERS, tmpC));
+    }
     T.mesh.instanceColor.needsUpdate = true;
+    ext.instanceColor.needsUpdate = true;
   }
   // while warning only the cells that are going to change get repainted
   function pulseWarn(pulse) {
