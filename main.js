@@ -495,7 +495,9 @@ function buildSnapshot() {
       };
     }
   }
-  return { t: 'snap', seq: ++NET.seq, ht: Math.round(performance.now()), g, ps, zs, ds, ms, w, pa };
+  // shots and blasts since the last snapshot (guests draw cosmetic copies)
+  const sh = (NET.shots || []).splice(0), fx = (NET.fx || []).splice(0);
+  return { t: 'snap', seq: ++NET.seq, ht: Math.round(performance.now()), g, ps, zs, ds, ms, w, pa, sh, fx };
 }
 function guestCoinMesh(x, z) {
   const m = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.07, 12),
@@ -714,6 +716,7 @@ function applySnapshot(s) {
         } else { mines[i].mesh.position.x = mm[i].x; mines[i].mesh.position.z = mm[i].z; }
       }
     } catch (e) {}
+    try { applyNetShots(s); } catch (e) {}
     // Flash Floor: keep the floor clock and the blue tiles in step with the host
     try {
       if (fOn() && s.g.ft !== undefined) {
@@ -782,6 +785,74 @@ function handleNetEv(e) {
   } catch (e) {}
 }
 let NET_GUEST_SHOT = 0;
+// ---- co-op bullets. The host owns every real bullet (hits, damage). It logs
+// each new one here; guests draw cosmetic copies that fly the same path and
+// stop at walls/zombies. A guest's own shots are drawn the moment they fire.
+function netShot(p, start, v, vy, grav, life, color, r, phaze) {
+  if (!isNet() || !isHost()) return;
+  NET.shots = NET.shots || [];
+  if (NET.shots.length >= 80) return;
+  NET.shots.push({ o: p.slot, at: Math.round(performance.now()), x: +start.x.toFixed(2), y: +start.y.toFixed(2), z: +start.z.toFixed(2),
+    vx: +v.x.toFixed(2), vz: +v.z.toFixed(2), vy: vy ? +vy.toFixed(2) : 0, g: grav || 0, l: +life.toFixed(2), c: color, r: +(r || 0.14).toFixed(2), ph: phaze ? 1 : 0 });
+}
+let fxBullets = [];
+const fxGeoCache = {};
+function fxBullet(x, y, z, vx, vz, vy, grav, life, color, r, phaze, age) {
+  const key = (r || 0.14).toFixed(2);
+  const geo = fxGeoCache[key] || (fxGeoCache[key] = new THREE.SphereGeometry(r || 0.14, 8, 8));
+  const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color }));
+  const b = { mesh, vx, vz, vy: vy || 0, g: grav || 0, life, phaze };
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  fxBullets.push(b);
+  if (age > 0) stepFxBullet(b, Math.min(age, 0.4));   // catch up for network delay
+  return b;
+}
+// returns true when the cosmetic bullet is done
+function stepFxBullet(b, dt) {
+  const p = b.mesh.position;
+  b.life -= dt;
+  p.x += b.vx * dt; p.z += b.vz * dt;
+  if (b.g) {
+    b.vy -= b.g * dt; p.y += b.vy * dt;
+    if (p.y <= groundY(p.x, p.z) + 0.15) return true;      // grenade landed (the host sends the blast)
+  }
+  if (b.life <= 0 || Math.abs(p.x) > ARENA_HALF || Math.abs(p.z) > ARENA_HALF) return true;
+  if (!b.phaze && pointHitsObstacle(p.x, p.z)) return true;
+  if (!b.phaze && !b.g && tOn() && TERRAIN.blocksPoint(p.x, p.y, p.z)) return true;
+  if (!b.g) {
+    for (const z of zombies) {
+      const zp = z.group.position, dx = p.x - zp.x, dz = p.z - zp.z;
+      if (dx * dx + dz * dz < (z.isBoss ? 1.5 : 1.0) && p.y < zp.y + 3.6 && p.y > zp.y - 0.6) {
+        if (z.invisible) continue;
+        burst(p.clone(), 0xffee88, 0.3);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function updateFxBullets(dt) {
+  for (let i = fxBullets.length - 1; i >= 0; i--) {
+    const b = fxBullets[i];
+    if (stepFxBullet(b, dt)) { scene.remove(b.mesh); b.mesh.material.dispose(); fxBullets.splice(i, 1); }
+  }
+}
+function clearFxBullets() { for (const b of fxBullets) { scene.remove(b.mesh); b.mesh.material.dispose(); } fxBullets = []; }
+// guest: spawn the host's new shots (skipping our own — we drew those already)
+function applyNetShots(s) {
+  const hostNow = performance.now() / 1000 - (NET.clockOff || 0);
+  for (const b of (s.sh || [])) {
+    if (b.o === NET.slot && !b.g) continue;
+    const age = Math.max(0, hostNow - b.at / 1000);
+    fxBullet(b.x, b.y, b.z, b.vx, b.vz, b.vy, b.g, b.l, b.c, b.r, !!b.ph, age);
+  }
+  for (const e of (s.fx || [])) {
+    burst(new THREE.Vector3(e.x, e.y, e.z), e.c, e.s);
+    try { sfx.boom(); } catch (err) {}
+    G.shake = Math.min(0.9, G.shake + 0.3);
+  }
+}
 // ---- guest interpolation: draw other hunters + zombies ~100 ms in the past,
 // smoothly between two real snapshots (steady even when packets arrive unevenly)
 const INTERP_DELAY = 0.1;
@@ -925,10 +996,23 @@ function updateGuestVisuals(dt) {
       if (player && player.alive && G.mouseFireHeld) {
         const now = performance.now() / 1000;
         const w = AW(player)[player.weaponIndex];
-        if (w && w.unlocked && now - NET_GUEST_SHOT > Math.max(0.05, w.cooldown)) {
+        if (w && w.unlocked && w.ammo > 0 && w.kind !== 'grenade' && w.kind !== 'mine' && now - NET_GUEST_SHOT > Math.max(0.05, w.cooldown)) {
           NET_GUEST_SHOT = now;
           player.flash.visible = true; player.flashT = 0.06;
           try { sfx.shoot(player.weaponIndex); } catch (e) {}
+          const dir = player.aim.clone(); dir.y = 0;
+          if (dir.lengthSq() > 1e-6) {
+            dir.normalize();
+            const pp = player.group.position;
+            const feet = tOn() ? (player._baseY || 0) : 0;
+            const rangeM = 1 + 0.2 * Math.max(0, Math.round(feet));
+            const r = w.kind === 'gun' ? (w.pellets > 1 ? 0.11 : 0.14) : 0.2;
+            for (let i = 0; i < (w.pellets || 1); i++) {
+              const a = Math.atan2(dir.x, dir.z) + (Math.random() - 0.5) * 2 * (w.spread || 0);
+              fxBullet(pp.x + dir.x * 1.1, feet + 1.2, pp.z + dir.z * 1.1, Math.sin(a) * w.bulletSpeed, Math.cos(a) * w.bulletSpeed,
+                0, 0, w.range * rangeM / w.bulletSpeed, w.color, r, !!w.wallIgnore, 0);
+            }
+          }
         }
       }
     } catch (e) {}
@@ -1673,6 +1757,7 @@ function clearWorld() {
   embers = [];
   gates = [];
   cracks = [];
+  clearFxBullets();
   gateMesh = null; gateGlow = null; gateShimmer = null;
   for (const p of players) {
     if (!p) continue;
@@ -2604,6 +2689,7 @@ function fireWeapon(p) {
     mesh.position.copy(start);
     scene.add(mesh);
     bullets.push({ mesh, vel: v, life: w.range * rangeM / w.bulletSpeed, damage: w.damage, kind: w.kind, blast: w.blast || 0, pierce: w.pierce || 0, hit: [], boom: false, wi: p.weaponIndex, phaze: !!w.wallIgnore });
+    netShot(p, start, v, 0, 0, w.range * rangeM / w.bulletSpeed, w.color, geo.parameters.radius, !!w.wallIgnore);
   }
   if (w.kind === 'gun' || w.kind === 'rocket') { p.flash.visible = true; p.flashT = 0.06; }
   if (p === player) {
@@ -2640,6 +2726,7 @@ function throwGrenade(p, power) {
   scene.add(mesh);
   bullets.push({ mesh, vel: v, vy: vy0, life: 4, damage: w.damage, kind: w.kind,
     blast: w.blast || 0, pierce: 0, hit: [], boom: false, wi: p.weaponIndex, grav: 20 });
+  netShot(p, start, v, vy0, 20, 4, w.color, 0.2, false);
   if (p === player) {
     muzzleLight.position.copy(start); muzzleLight.intensity = 3;
     G.shake = Math.min(0.5, G.shake + 0.2);
@@ -3012,7 +3099,7 @@ window.startGame = function (mapKey, fromNet) {
   G.diff = isNet() ? (NET.diffPick || 0) : (window.__diffSolo || 0);
   NET.mapPick = G.mapKey;
   NET.snapTimer = 0; NET.inTimer = 0; NET.pendingWsel = -1; NET.seq = 0;
-  NET.inSq = 0; NET.pred = []; NET.lastSig = ''; NET.clockOff = undefined;
+  NET.inSq = 0; NET.pred = []; NET.lastSig = ''; NET.clockOff = undefined; NET.shots = []; NET.fx = [];
   try {
     const veil = document.getElementById('host-shop-veil');
     if (veil) veil.style.display = 'none';
@@ -4074,6 +4161,10 @@ function explode(pos, radius, damage, opts) {
   const hurtZ = opts.hurtZombies !== false;
   const hurtP = !!opts.hurtPlayer;
   burst(pos, opts.color === undefined ? 0xff8833 : opts.color, opts.size || 1.1);
+  if (isNet() && isHost()) {   // guests replay the blast (visual + sound only)
+    NET.fx = NET.fx || [];
+    if (NET.fx.length < 20) NET.fx.push({ x: +pos.x.toFixed(2), y: +(pos.y || 0).toFixed(2), z: +pos.z.toFixed(2), c: opts.color === undefined ? 0xff8833 : opts.color, s: opts.size || 1.1 });
+  }
   muzzleLight.position.set(pos.x, 1.5, pos.z); muzzleLight.intensity = 5;
   G.shake = Math.min(0.9, G.shake + 0.45);
   sfx.boom();
@@ -4514,8 +4605,10 @@ function updateCamera(dt) {
   camera.lookAt(look);
 }
 
+let lastDrawAt = 0;
 function animate() {
   requestAnimationFrame(animate);
+  lastDrawAt = performance.now();
   frame(true);
 }
 // One game step. draw=false runs the simulation without rendering (used to
@@ -4556,6 +4649,7 @@ function frame(draw) {
       if (tOn()) { TERRAIN.update(dt); if (TERRAIN.state === 'rise') G.shake = Math.max(G.shake, 0.3); }
       if (fOn()) FLASH.update(dt, G.state === 'playing');
       updateGuestVisuals(dt);
+      updateFxBullets(dt);
       updateCracks(dt);
       updateBursts(dt);
       try {
@@ -4613,7 +4707,9 @@ function frame(draw) {
     worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
     worker.onmessage = () => {
       try {
-        if (document.hidden && isNet() && isHost() && (G.state === 'playing' || G.state === 'intermission')) frame(false);
+        // step whenever drawing has stalled — hidden, minimised, or covered
+        // (some browsers throttle a covered window without reporting it hidden)
+        if (performance.now() - lastDrawAt > 120 && isNet() && isHost() && (G.state === 'playing' || G.state === 'intermission')) frame(false);
       } catch (e) {}
     };
   } catch (e) { worker = null; }
@@ -4636,6 +4732,7 @@ window.__game = {
   get player() { return player; },
   get terrain() { return TERRAIN; },
   get flash() { return FLASH; },
+  get fxBullets() { return fxBullets.length; },
   fn: {
     startGame: window.startGame, startRound, openPause, toggleShop, showRoom: window.showRoom,
     killPlayer, hurtPlayer, fireWeapon, nearestPlayer, switchWeapon,
